@@ -1126,7 +1126,7 @@
       var est = HK.estimateOcrCost(job.total, job.engine, job.model);
       avg = (est.minutes * 60) / Math.max(1, Math.ceil(job.total / conc));
     }
-    var sec = Math.ceil(job.pending.length / conc) * avg;
+    var sec = Math.ceil(waitingCount(job) / conc) * avg;
     return sec / 60;
   }
 
@@ -1188,7 +1188,7 @@
       } else if (job.paused) {
         text = job.inFlight ? ('⏸ 일시정지 — 진행 중인 ' + job.inFlight + '쪽을 마무리하고 멈춰요…') : ('⏸ 일시정지됨 — 이어하기를 누르면 남은 ' + job.pending.length + '쪽부터 계속해요');
       } else {
-        text = job.engine === 'tesseract' ? '🧩 Tesseract.js로 결과 텍스트를 뽑는 중…' : '🔍 ' + Math.max(1, Math.min(OCR_CONCURRENCY, job.inFlight || 1)) + '쪽씩 병렬로 OCR 중…';
+        text = job.engine === 'tesseract' ? '🧩 Tesseract.js로 결과 텍스트를 뽑는 중…' : (job.inFlight >= 2 ? ('🔍 ' + job.inFlight + '쪽씩 병렬로 OCR 중…') : '🔍 OCR 중…');
       }
       if (msg.dataset.last !== text) {
         msg.textContent = text;
