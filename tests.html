@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="ko" data-theme="auto">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>하끝 구술 퀴즈 · 로직 테스트</title>
+  <link rel="stylesheet" href="./styles.css">
+  <style>
+    body { padding: 16px 12px 40px; }
+    .pass { color: var(--good); font-weight: 800; }
+    .fail { color: var(--bad); font-weight: 800; }
+    .t-row { font-size: 0.86rem; padding: 5px 8px; border-bottom: 1px solid var(--line); }
+    .t-row.failed { background: var(--bad-bg); color: var(--bad); }
+    #summary { font-size: 1.1rem; margin: 10px 0; }
+  </style>
+</head>
+<body>
+  <main style="max-width:720px;margin:0 auto;">
+    <h1 style="font-size:1.2rem;">하끝 구술 퀴즈 · core 로직 테스트</h1>
+    <div id="summary">실행 중…</div>
+    <div id="list" class="card"></div>
+    <p class="muted small">앱: <a href="./">index.html</a></p>
+  </main>
+  <script src="./core.js?v=1.0.0"></script>
+  <script src="./tests/core.test.js?v=1.0.0"></script>
+  <script>
+    (function () {
+      var out = document.getElementById('summary');
+      var list = document.getElementById('list');
+      try {
+        var r = window.runCoreTests(window.HKCore);
+        out.innerHTML = r.failed === 0
+          ? '<span class="pass">✅ 전부 통과 — ' + r.passed + '/' + (r.passed + r.failed) + '</span>'
+          : '<span class="fail">❌ ' + r.failed + '개 실패 — ' + r.passed + '/' + (r.passed + r.failed) + '</span>';
+        list.innerHTML = r.results.map(function (x) {
+          return '<div class="t-row' + (x.ok ? '' : ' failed') + '">' + (x.ok ? '✅ ' : '❌ ') + x.name + (x.ok ? '' : ' — ' + x.detail) + '</div>';
+        }).join('');
+        window.__testResult = { passed: r.passed, failed: r.failed };
+      } catch (e) {
+        out.innerHTML = '<span class="fail">오류: ' + e.message + '</span>';
+        window.__testResult = { passed: 0, failed: 1, error: String(e) };
+      }
+    })();
+  </script>
+</body>
+</html>

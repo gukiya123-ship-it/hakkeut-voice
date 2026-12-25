@@ -1,0 +1,26 @@
+{
+  "id": "/hakkeut-voice/",
+  "name": "하끝 구술 퀴즈",
+  "short_name": "하끝 퀴즈",
+  "description": "하끝 PDF를 올리면 단원별 구술 퀴즈·음성 문답·원문 대조 엄격 채점·읽어주기까지 해 주는 학습 앱",
+  "lang": "ko",
+  "dir": "ltr",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "portrait-primary",
+  "background_color": "#f7f3ff",
+  "theme_color": "#f7f3ff",
+  "categories": ["education", "productivity"],
+  "icons": [
+    { "src": "./icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "./icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "./icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    { "name": "퀴즈 내기", "short_name": "퀴즈", "url": "./?tab=quiz", "icons": [{ "src": "./icon-192.png", "sizes": "192x192" }] },
+    { "name": "읽어주기", "short_name": "읽기", "url": "./?tab=read", "icons": [{ "src": "./icon-192.png", "sizes": "192x192" }] },
+    { "name": "오늘 복습", "short_name": "복습", "url": "./?tab=review", "icons": [{ "src": "./icon-192.png", "sizes": "192x192" }] }
+  ]
+}

@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="ko" data-theme="auto" data-font="normal">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f7f3ff">
+  <meta name="description" content="하끝 PDF를 올려 단원별 구술 퀴즈·음성 문답·엄격 채점·읽어주기까지 하는 학습 PWA">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="하끝 퀴즈">
+  <title>하끝 구술 퀴즈</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="apple-touch-icon" href="./icon-180.png">
+  <link rel="icon" type="image/png" href="./icon-192.png">
+  <link rel="stylesheet" href="./styles.css?v=1.0.0">
+</head>
+<body>
+<div id="updateBanner" class="update-banner" hidden>
+  <span>새 버전이 준비됐어요</span>
+  <button id="btnReload" class="btn small primary">새로고침</button>
+</div>
+
+<header class="topbar">
+  <div class="brand">
+    <img src="./icon-192.png" alt="" class="brand-icon" width="34" height="34">
+    <div class="brand-text">
+      <h1>하끝 구술 퀴즈</h1>
+      <span class="ver">v1.0.0</span>
+    </div>
+  </div>
+  <label class="doc-chip" title="자료 전환">
+    <span class="visually-hidden">현재 자료</span>
+    <select id="docSelect"></select>
+  </label>
+</header>
+
+<main id="app">
+  <!-- ================= 퀴즈 ================= -->
+  <section id="tab-quiz" class="tab-panel active" aria-label="퀴즈">
+    <div class="card setup-card">
+      <label class="field">
+        <span>단원</span>
+        <select id="quizChapter"></select>
+      </label>
+      <div class="field">
+        <span>퀴즈 유형</span>
+        <div class="chips" id="quizTypeChips" role="group" aria-label="퀴즈 유형">
+          <button type="button" class="chip active" data-type="essay">서술·구술형</button>
+          <button type="button" class="chip" data-type="ox">O/X·단답</button>
+          <button type="button" class="chip" data-type="mixed">혼합</button>
+        </div>
+      </div>
+      <button id="btnGenerate" class="btn primary block big">🎲 이 단원에서 문제 내기</button>
+      <div id="genStatus" class="status" hidden></div>
+    </div>
+
+    <div id="quizCard" class="card quiz-card" hidden>
+      <div class="quiz-meta">
+        <span id="quizModeBadge" class="badge">서술·구술형</span>
+        <span id="quizChapterLabel" class="muted"></span>
+        <span id="quizSourcePages" class="muted"></span>
+      </div>
+      <div id="quizQuestion" class="question"></div>
+      <div class="row gap wrap">
+        <button id="btnReadQuestion" class="btn ghost small">🔊 문제 듣기</button>
+        <button id="btnNewQuestion" class="btn ghost small">🎲 다른 문제</button>
+      </div>
+    </div>
+
+    <div id="answerCard" class="card" hidden>
+      <div class="row space">
+        <span class="label">내 답변</span>
+        <button id="btnClearAnswer" class="link-btn" type="button">지우기</button>
+      </div>
+      <textarea id="answerInput" rows="3" placeholder="마이크 버튼을 눌러 말하거나, 여기에 타이핑해도 돼요."></textarea>
+      <div class="mic-row">
+        <button id="btnMic" class="mic-btn" type="button" aria-label="마이크로 답변하기">
+          <span class="mic-ico">🎙️</span><span id="micLabel">말로 답하기</span>
+        </button>
+        <button id="btnSubmit" class="btn primary grow big" type="button">채점하기</button>
+      </div>
+      <div id="interim" class="interim" hidden></div>
+      <div id="quizStatus" class="status" hidden></div>
+    </div>
+
+    <div id="feedbackCard" class="card feedback" hidden></div>
+  </section>
+
+  <!-- ================= 읽어주기 ================= -->
+  <section id="tab-read" class="tab-panel" aria-label="읽어주기">
+    <div class="card setup-card">
+      <label class="field">
+        <span>읽을 단원</span>
+        <select id="readChapter"></select>
+      </label>
+      <div class="row gap wrap">
+        <button id="btnReaderMic" class="btn soft" type="button">🎙️ 말로 찾아 읽기</button>
+        <button id="btnReadFromStart" class="btn ghost" type="button">⏮ 처음부터</button>
+      </div>
+      <div class="hint-chips" id="readHints">
+        <button type="button" class="chip tiny" data-cmd="3단원 읽어줘">“3단원 읽어줘”</button>
+        <button type="button" class="chip tiny" data-cmd="1페이지 읽어줘">“1페이지 읽어줘”</button>
+        <button type="button" class="chip tiny" data-cmd="표본감사 부분 읽어줘">“표본감사 부분 읽어줘”</button>
+      </div>
+      <div class="row gap">
+        <input id="readSearch" type="search" placeholder="키워드/문장으로 찾기 (예: 표본감사)" enterkeyhint="search" autocomplete="off">
+        <button id="btnReadSearch" class="btn soft" type="button">찾아 읽기</button>
+      </div>
+      <div id="readerInterim" class="interim" hidden></div>
+      <div id="readerCmdMsg" class="status" hidden></div>
+    </div>
+
+    <div class="card reader-card">
+      <div class="reader-meta">
+        <span id="readerPage">- 쪽</span>
+        <span id="readerProgress">0 / 0</span>
+      </div>
+      <div id="readerText" class="reader-text" aria-live="off"></div>
+    </div>
+  </section>
+
+  <!-- ================= 복습 ================= -->
+  <section id="tab-review" class="tab-panel" aria-label="복습">
+    <div class="card">
+      <div class="row space">
+        <h2>오늘 복습할 문항 <span id="dueCount" class="badge">0</span></h2>
+      </div>
+      <div id="dueList" class="due-list"></div>
+      <button id="btnStartReview" class="btn primary block" type="button">🔁 오늘 복습 시작</button>
+    </div>
+    <div class="card">
+      <h2>단원별 진도·약점</h2>
+      <div id="statsList" class="stats-list"></div>
+    </div>
+  </section>
+
+  <!-- ================= 자료 ================= -->
+  <section id="tab-docs" class="tab-panel" aria-label="자료">
+    <div class="card">
+      <h2>PDF 올리기</h2>
+      <p class="muted">PDF 원본은 이 기기 브라우저 안에서만 읽고 저장해요. 외부 서버로 보내지 않아요.</p>
+      <input type="file" id="pdfInput" accept="application/pdf,.pdf" multiple class="visually-hidden">
+      <label for="pdfInput" class="btn primary block upload-label">📄 PDF 파일 선택 (여러 개 가능)</label>
+      <div id="uploadStatus" class="status" hidden></div>
+    </div>
+    <div class="card">
+      <h2>저장된 자료</h2>
+      <div id="docList" class="doc-list"></div>
+    </div>
+    <div class="card">
+      <div class="row space">
+        <h2>단원 목록 <span id="chapterEditDoc" class="muted small"></span></h2>
+        <button id="btnRedetect" class="btn soft small" type="button">🔄 자동 감지 다시</button>
+      </div>
+      <p class="muted">제목을 고쳐 쓰고, <b>합치기</b>나 <b>나누기</b>로 단원 범위를 다듬을 수 있어요.</p>
+      <div id="chapterList" class="chapter-list"></div>
+    </div>
+  </section>
+
+  <!-- ================= 설정 ================= -->
+  <section id="tab-settings" class="tab-panel" aria-label="설정">
+    <div class="card">
+      <h2>AI 연결 (APIMaster)</h2>
+      <label class="field"><span>API 주소</span><input id="setBaseUrl" type="url" inputmode="url" autocomplete="off" spellcheck="false"></label>
+      <label class="field"><span>API 키 <em class="muted">— 이 기기에만 저장</em></span>
+        <span class="row gap">
+          <input id="setApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="sk-...">
+          <button id="btnToggleKey" class="btn ghost small" type="button">보기</button>
+        </span>
+      </label>
+      <label class="field"><span>기본 모델 (서술·구술 채점)</span>
+        <input id="setModel" list="modelList" autocomplete="off" spellcheck="false">
+        <datalist id="modelList">
+          <option value="gpt-6.2-sol"></option>
+          <option value="gpt-6-luna"></option>
+        </datalist>
+      </label>
+      <label class="field"><span>빠른 모델 (O/X·단답)</span>
+        <input id="setFastModel" list="modelList" autocomplete="off" spellcheck="false">
+      </label>
+      <div class="row gap wrap">
+        <button id="btnTestConn" class="btn soft" type="button">🔌 연결 테스트</button>
+        <button id="btnSaveSettings" class="btn primary" type="button">저장</button>
+      </div>
+      <div id="connStatus" class="status" hidden></div>
+    </div>
+
+    <div class="card">
+      <h2>음성 엔진</h2>
+      <label class="field"><span>문제 읽어주기 (TTS)</span>
+        <select id="setTtsEngine">
+          <option value="web">Web Speech (무료·기본)</option>
+          <option value="openai">OpenAI /audio/speech (고음질·유료)</option>
+        </select>
+      </label>
+      <label class="field" id="webVoiceField"><span>Web Speech 목소리</span>
+        <select id="setWebVoice"><option value="">자동 (한국어)</option></select>
+      </label>
+      <label class="field" id="openaiTtsField"><span>OpenAI TTS 모델 / 목소리</span>
+        <span class="row gap">
+          <input id="setTtsModel" autocomplete="off" spellcheck="false" placeholder="gpt-4o-mini-tts">
+          <select id="setTtsVoice">
+            <option value="alloy">alloy</option>
+            <option value="nova">nova</option>
+            <option value="shimmer">shimmer</option>
+            <option value="onyx">onyx</option>
+            <option value="sage">sage</option>
+          </select>
+        </span>
+      </label>
+      <label class="field"><span>내 답변 받아쓰기 (STT)</span>
+        <select id="setSttEngine">
+          <option value="web">Web Speech (무료·기본)</option>
+          <option value="whisper">Whisper /audio/transcriptions (정밀·유료)</option>
+        </select>
+      </label>
+      <label class="field" id="whisperModelField"><span>Whisper 모델</span>
+        <input id="setSttModel" autocomplete="off" spellcheck="false" placeholder="whisper-1">
+      </label>
+      <div class="row gap wrap">
+        <button id="btnTestTts" class="btn soft" type="button">🔊 목소리 테스트</button>
+      </div>
+      <div id="ttsStatus" class="status" hidden></div>
+    </div>
+
+    <div class="card">
+      <h2>대화·화면</h2>
+      <label class="toggle"><input id="setAutoRead" type="checkbox"><span>문제·피드백 자동 읽어주기</span></label>
+      <label class="toggle"><input id="setAutoListen" type="checkbox"><span>문제를 읽은 뒤 자동으로 마이크 켜기 (핸즈프리)</span></label>
+      <label class="toggle"><input id="setAutoSend" type="checkbox"><span>말을 마치면 자동으로 채점</span></label>
+      <label class="field"><span>테마</span>
+        <select id="setTheme">
+          <option value="auto">기기 설정 따르기</option>
+          <option value="light">라이트 (파스텔)</option>
+          <option value="dark">다크</option>
+        </select>
+      </label>
+      <label class="field"><span>글씨 크기</span>
+        <select id="setFont">
+          <option value="normal">보통</option>
+          <option value="large">크게</option>
+          <option value="xlarge">아주 크게</option>
+        </select>
+      </label>
+      <button id="btnSavePrefs" class="btn primary" type="button">적용</button>
+    </div>
+
+    <div class="card">
+      <h2>데이터</h2>
+      <div class="row gap wrap">
+        <button id="btnExport" class="btn soft" type="button">⬇ 내보내기 (JSON)</button>
+        <label for="importInput" class="btn soft upload-label">⬆ 가져오기</label>
+        <input type="file" id="importInput" accept="application/json,.json" class="visually-hidden">
+        <button id="btnReset" class="btn ghost danger" type="button">🗑 전체 초기화</button>
+      </div>
+      <p class="muted small">내보내기에는 API 키가 포함되지 않아요. 자료·복습 기록만 백업됩니다.</p>
+    </div>
+
+    <div class="card note-card">
+      <h2>기기별 음성 참고</h2>
+      <ul class="muted small">
+        <li><b>Android Chrome</b>: Web Speech TTS·STT 모두 잘 돼요. STT는 첫 사용 때 마이크 권한을 허용해야 하고, 화면을 꺼 두면 멈출 수 있어요.</li>
+        <li><b>iPhone Safari</b>: TTS는 되지만 Web Speech STT는 지원이 들쭉날쭉해요. 안 되면 설정에서 Whisper로 바꾸거나 타이핑을 쓰세요. 무음 모드에서는 소리가 안 날 수 있어요.</li>
+        <li><b>PC Chrome/Edge</b>: Web Speech 둘 다 되고, 잠금화면·알림바 MediaSession 컨트롤도 지원돼요.</li>
+        <li>Web Speech TTS는 <b>사용자의 말을 읽는 도중에만</b> 목소리를 써요. 화면이 꺼지면 브라우저가 멈출 수 있으니 오래 들을 땐 화면을 켜 두세요.</li>
+      </ul>
+    </div>
+  </section>
+</main>
+
+<nav class="bottom-nav" aria-label="주요 메뉴">
+  <button type="button" class="nav-btn active" data-tab="quiz"><span class="nav-ico">🎯</span><span>퀴즈</span></button>
+  <button type="button" class="nav-btn" data-tab="read"><span class="nav-ico">🎧</span><span>읽기</span></button>
+  <button type="button" class="nav-btn" data-tab="review"><span class="nav-ico">📚</span><span>복습</span><i id="navBadge" class="nav-badge" hidden>0</i></button>
+  <button type="button" class="nav-btn" data-tab="docs"><span class="nav-ico">📄</span><span>자료</span></button>
+  <button type="button" class="nav-btn" data-tab="settings"><span class="nav-ico">⚙️</span><span>설정</span></button>
+</nav>
+
+<div class="reader-controls" id="readerControls" hidden>
+  <button id="btnPrevPara" class="rc-btn" type="button" aria-label="이전 문단">⏮</button>
+  <button id="btnPlayPause" class="rc-btn play" type="button" aria-label="재생/일시정지">▶</button>
+  <button id="btnNextPara" class="rc-btn" type="button" aria-label="다음 문단">⏭</button>
+  <button id="btnSpeed" class="rc-btn wide" type="button" aria-label="읽기 속도">1.0×</button>
+  <button id="btnRepeat" class="rc-btn wide" type="button" aria-pressed="false" aria-label="문단 반복">🔁 반복</button>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+
+<script src="./core.js?v=1.0.0"></script>
+<script src="./app.js?v=1.0.0"></script>
+</body>
+</html>
