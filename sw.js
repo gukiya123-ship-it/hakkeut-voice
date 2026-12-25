@@ -1,12 +1,12 @@
-/* 하끝 구술 퀴즈 서비스 워커 v1.0.0 — 앱 껍데기와 pdf.js만 캐시, AI API·음성 요청은 절대 캐시하지 않음 */
-const VERSION = '1.0.0';
-const CACHE = 'hakkeut-voice-v1.0.0';
+/* 하끝 구술 퀴즈 서비스 워커 v1.1.0 — 앱 껍데기와 pdf.js만 캐시, AI API·음성·Tesseract 요청은 절대 캐시하지 않음 */
+const VERSION = '1.1.0';
+const CACHE = 'hakkeut-voice-v1.1.0';
 const SHELL = [
   './',
   './index.html',
-  './styles.css?v=1.0.0',
-  './core.js?v=1.0.0',
-  './app.js?v=1.0.0',
+  './styles.css?v=1.1.0',
+  './core.js?v=1.1.0',
+  './app.js?v=1.1.0',
   './manifest.webmanifest',
   './icon-180.png',
   './icon-192.png',

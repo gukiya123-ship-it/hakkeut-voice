@@ -195,6 +195,135 @@
     eq('토크나이즈: 조사 제거', HK.tokenize('표본감사는 절차를 검사하는'), ['표본감사는', '절차를', '검사하는']);
     ok('단원 텍스트 덧붙이기', HK.chapterText(sample, sample.chapters[0]).indexOf('감사의 목적') !== -1);
 
+    /* 10) 스캔 PDF 감지 · OCR 범위 파싱 · 병합/이어하기 · 비용 추정 (v1.1.0) */
+    var emptyPages = [1, 2, 3, 4, 5].map(function (n) { return { page: n, text: '' }; });
+    var scanEmpty = HK.analyzeScanPages(emptyPages);
+    ok('스캔감지: 텍스트 전부 빈 PDF → scanned', scanEmpty.scanned === true && scanEmpty.pageCount === 5 && scanEmpty.lowPages.length === 5, JSON.stringify(scanEmpty));
+    eq('스캔감지: OCR 필요 쪽 = 전체', scanEmpty.needPages, [1, 2, 3, 4, 5]);
+
+    var textPages = [1, 2, 3, 4].map(function (n) { return { page: n, text: '감사의 목적은 재무제표에 대한 의견을 표명하는 것이다. ' + n + '쪽 본문입니다.' }; });
+    var scanText = HK.analyzeScanPages(textPages);
+    ok('스캔감지: 글자 있는 PDF → scanned 아님', scanText.scanned === false && scanText.needPages.length === 0 && scanText.textPages === 4, JSON.stringify(scanText));
+
+    var mixedMostlyScan = [
+      { page: 1, text: '제1장 감사 목적\n' + new Array(12).join('가나다라마바사아자차카타파하 ') },
+      { page: 2, text: '' }, { page: 3, text: '   ' }, { page: 4, text: '짧음' }
+    ];
+    var scanMix = HK.analyzeScanPages(mixedMostlyScan);
+    ok('스캔감지: 3/4쪽이 20자 미만 → scanned', scanMix.scanned === true && scanMix.needPages.join(',') === '2,3,4' && scanMix.textPages === 1, JSON.stringify(scanMix));
+
+    var halfScan = [
+      { page: 1, text: '가나다라마바사아자차카타파하가나다라마바사아자차카타파하' },
+      { page: 2, text: '' }, { page: 3, text: '가나다라마바사아자차카타파하가나다라마바사아자차카타파하' }, { page: 4, text: '' }
+    ];
+    ok('스캔감지: 딱 절반(2/4)은 스캔으로 보지 않음(단, OCR 필요 쪽은 남음)', HK.analyzeScanPages(halfScan).scanned === false && HK.analyzeScanPages(halfScan).needPages.join(',') === '2,4', JSON.stringify(HK.analyzeScanPages(halfScan)));
+    ok('스캔감지: 1쪽짜리 빈 쪽은 scanned', HK.analyzeScanPages([{ page: 1, text: '' }]).scanned === true);
+    ok('스캔감지: 19자(공백 뺌)는 미만, 20자는 아님', HK.analyzeScanPages([{ page: 1, text: '가나다라마바사아자차카타파하가나다라마' }]).needPages.length === 1 && HK.analyzeScanPages([{ page: 1, text: '가나다라마바사아자차카타파하가나다라마바' }]).needPages.length === 0, HK.analyzeScanPages([{ page: 1, text: '가나다라마바사아자차카타파하가나다라마' }]).needPages.length + ' / ' + HK.analyzeScanPages([{ page: 1, text: '가나다라마바사아자차카타파하가나다라마바' }]).needPages.length);
+
+    var ocrDonePages = [
+      { page: 1, text: '제1장 감사', ocr: true },
+      { page: 2, text: '', ocr: true },
+      { page: 3, text: '' },
+      { page: 4, text: '' }
+    ];
+    var sum1 = HK.summarizeOcr(ocrDonePages);
+    ok('OCR요약: 완료 2쪽(빈 쪽 포함) · 남은 2쪽', sum1.ocrDone === 2 && sum1.remaining === 2 && sum1.pageCount === 4, JSON.stringify(sum1));
+    eq('스캔감지: ocr 완료 쪽은 needPages에서 제외', HK.analyzeScanPages(ocrDonePages).needPages, [3, 4]);
+
+    eq('범위: 1-50 → 36쪽이면 1~36으로 클램프', HK.parsePageRangeInput('1-50', 36).pages.length, 36);
+    eq('범위: 1-50 → 마지막 쪽 36', HK.parsePageRangeInput('1-50', 36).pages[35], 36);
+    eq('범위: 31-36', HK.parsePageRangeInput('31-36', 36).pages, [31, 32, 33, 34, 35, 36]);
+    eq('범위: 1,3,5-8 중복 제거 정렬', HK.parsePageRangeInput('1,3,5-8,5, 3', 36).pages, [1, 3, 5, 6, 7, 8]);
+    eq('범위: ~ 물결표', HK.parsePageRangeInput('8~10', 36).pages, [8, 9, 10]);
+    eq('범위: 거꾸로 쓴 8-3은 3~8', HK.parsePageRangeInput('8-3', 36).pages, [3, 4, 5, 6, 7, 8]);
+    eq('범위: 전체', HK.parsePageRangeInput('전체', 5).pages, [1, 2, 3, 4, 5]);
+    ok('범위: 빈 입력 오류', HK.parsePageRangeInput('', 36).ok === false && /입력/.test(HK.parsePageRangeInput('', 36).error));
+    ok('범위: 글자 입력 오류', HK.parsePageRangeInput('abc', 36).ok === false);
+    ok('범위: 범위 밖(50-60) 오류', HK.parsePageRangeInput('50-60', 36).ok === false && /1~36/.test(HK.parsePageRangeInput('50-60', 36).error));
+    ok('범위: 범위 밖 단일 쪽(99) 오류', HK.parsePageRangeInput('99', 36).ok === false);
+    eq('범위: 0-3은 1부터로 보정', HK.parsePageRangeInput('0-3', 36).pages, [1, 2, 3]);
+
+    var fullScan36 = [];
+    for (var sp = 1; sp <= 36; sp++) fullScan36.push({ page: sp, text: '' });
+    eq('선택: 전체 → 36쪽', HK.selectOcrPages(fullScan36, { mode: 'all' }).pages.length, 36);
+    eq('선택: 앞 30쪽만 먼저 → 1~30', HK.selectOcrPages(fullScan36, { mode: 'first30' }).pages.length, 30);
+    eq('선택: 앞 30쪽 첫/끝 쪽', [HK.selectOcrPages(fullScan36, { mode: 'first30' }).pages[0], HK.selectOcrPages(fullScan36, { mode: 'first30' }).pages[29]], [1, 30]);
+    eq('선택: 직접 입력 31-36', HK.selectOcrPages(fullScan36, { mode: 'custom', custom: '31-36' }).pages, [31, 32, 33, 34, 35, 36]);
+    eq('선택: 직접 입력 1-50 → 36쪽 전체', HK.selectOcrPages(fullScan36, { mode: 'custom', custom: '1-50' }).pages.length, 36);
+    ok('선택: 직접 입력 오류 전달', HK.selectOcrPages(fullScan36, { mode: 'custom', custom: 'abc' }).ok === false);
+
+    // 이어하기: 1~30쪽은 이미 OCR 완료(ocr:true)인 상태에서 나머지
+    var partial36 = fullScan36.map(function (p) { return p.page <= 30 ? { page: p.page, text: 'OCR 텍스트 ' + p.page, ocr: true } : p; });
+    eq('이어하기: 전체 → 남은 31~36', HK.selectOcrPages(partial36, { mode: 'all' }).pages, [31, 32, 33, 34, 35, 36]);
+    eq('이어하기: 앞 30쪽 → 남은 없음', HK.selectOcrPages(partial36, { mode: 'first30' }).pages, []);
+    ok('이어하기: 이미 완료된 범위(1-30) 직접 입력 → 0쪽/오류', HK.selectOcrPages(partial36, { mode: 'custom', custom: '1-30' }).ok === false);
+
+    // 텍스트 있는 쪽은 범위에 걸려도 OCR 대상에서 빠진다
+    var mixed12 = [];
+    for (var mp = 1; mp <= 6; mp++) mixed12.push({ page: mp, text: mp >= 3 ? '이미 글자가 있는 본문입니다. 아주 긴 문장으로 20자를 넘깁니다.' : '' });
+    eq('선택: 글자 있는 쪽 제외하고 스캔 쪽만', HK.selectOcrPages(mixed12, { mode: 'all' }).pages, [1, 2]);
+    eq('선택: 직접 입력 1-3 → 스캔 쪽 1,2만', HK.selectOcrPages(mixed12, { mode: 'custom', custom: '1-3' }).pages, [1, 2]);
+
+    // 비전 OCR 메시지 구성
+    var om = HK.buildOcrMessages(7, 'data:image/jpeg;base64,AAAA');
+    ok('OCR 메시지: system + user 2개', om.length === 2 && om[0].role === 'system' && om[1].role === 'user');
+    ok('OCR 메시지: 유저 content는 배열 [text, image_url]', Array.isArray(om[1].content) && om[1].content[0].type === 'text' && om[1].content[1].type === 'image_url');
+    ok('OCR 메시지: 요청 문구 원문 포함', om[1].content[0].text.indexOf('이 교재 페이지의 모든 한글/영문/번호/표/기호를 빠짐없이 원문 그대로 옮겨 적어줘. 요약·해설 금지.') !== -1);
+    ok('OCR 메시지: 쪽 번호 + 이미지 URL + detail high', om[1].content[0].text.indexOf('[7쪽]') === 0 && om[1].content[1].image_url.url === 'data:image/jpeg;base64,AAAA' && om[1].content[1].image_url.detail === 'high');
+
+    // OCR 응답 정리
+    eq('OCR 텍스트: 코드펜스 제거', HK.normalizeOcrText('```text\n제1장 감사 목적\n본문입니다.\n```'), '제1장 감사 목적\n본문입니다.');
+    eq('OCR 텍스트: 안내문 첫 줄 제거', HK.normalizeOcrText('다음은 이 페이지의 원문입니다:\n제1장 감사 목적\n본문입니다.'), '제1장 감사 목적\n본문입니다.');
+    eq('OCR 텍스트: 실제 본문 첫 줄은 유지', HK.normalizeOcrText('제1장 감사 목적\n본문입니다.'), '제1장 감사 목적\n본문입니다.');
+    eq('OCR 텍스트: 빈 응답 → 빈 문자열', HK.normalizeOcrText('   \n  '), '');
+
+    // 렌더 크기 (긴 변 최대 1800px)
+    var rtA4 = HK.computeRenderTarget(595, 842);
+    ok('렌더크기: A4(595×842) → 긴 변 1800px', rtA4.height === 1800 && rtA4.width === 1272 && rtA4.width <= 1800, JSON.stringify(rtA4));
+    var rtBig = HK.computeRenderTarget(3000, 4000);
+    ok('렌더크기: 큰 원본(3000×4000) → 1350×1800', rtBig.width === 1350 && rtBig.height === 1800, JSON.stringify(rtBig));
+    var rtSmall = HK.computeRenderTarget(100, 140);
+    ok('렌더크기: 작은 쪽은 4배 키움(최대 4배)', rtSmall.width === 400 && rtSmall.height === 560, JSON.stringify(rtSmall));
+    ok('렌더크기: 항상 긴 변 ≤ 1800', [[595, 842], [842, 595], [2000, 2000], [5000, 100], [10, 10]].every(function (wh) { var r = HK.computeRenderTarget(wh[0], wh[1]); return Math.max(r.width, r.height) <= 1800; }));
+
+    // 비용 추정 (APIMaster 실측 단가)
+    var estLuna30 = HK.estimateOcrCost(30, 'vision', 'gpt-6-luna');
+    near('비용: luna 30쪽 ≈ $0.0079', estLuna30.usd, 0.00793, 0.0003);
+    var estSol30 = HK.estimateOcrCost(30, 'vision', 'gpt-6.2-sol');
+    near('비용: sol 30쪽 ≈ $0.0303', estSol30.usd, 0.03026, 0.001);
+    ok('비용: sol이 luna보다 비쌈(약 3.8배)', estSol30.usd > estLuna30.usd * 3.5 && estSol30.usd < estLuna30.usd * 4.2, estSol30.usd + ' vs ' + estLuna30.usd);
+    ok('비용: 페이지 수에 비례', Math.abs(HK.estimateOcrCost(60, 'vision', 'gpt-6-luna').usd - estLuna30.usd * 2) < 1e-9);
+    eq('비용: 0쪽 → $0', HK.estimateOcrCost(0, 'vision', 'gpt-6-luna').usd, 0);
+    var estTess = HK.estimateOcrCost(30, 'tesseract', 'gpt-6-luna');
+    ok('비용: Tesseract는 무료(usd 0)', estTess.usd === 0 && estTess.engine === 'tesseract', JSON.stringify(estTess));
+    ok('시간: 30쪽 luna 예상 1.5분 · sol 2.3분', Math.abs(estLuna30.minutes - 1.5) < 1e-9 && Math.abs(estSol30.minutes - 2.3) < 1e-9, estLuna30.minutes + ' / ' + estSol30.minutes);
+    ok('시간: Tesseract 30쪽 2.5분', Math.abs(estTess.minutes - 2.5) < 1e-9, String(estTess.minutes));
+    ok('비용: 알 수 없는 모델은 sol 단가로 폴백', HK.estimateOcrCost(30, 'vision', 'weird-model').usd === estSol30.usd);
+    ok('실비용: usage 토큰으로 계산(luna 1쪽)', Math.abs(HK.ocrUsageCost(1400, 1600, 'gpt-6-luna') - estLuna30.usd / 30) < 1e-9);
+    eq('실비용: 토큰 0이면 0', HK.ocrUsageCost(0, 0, 'gpt-6-luna'), 0);
+
+    // OCR 결과 페이지 반영 · 캐시 병합
+    var pgBase = [{ page: 1, text: '' }, { page: 2, text: '원래 글자 있는 쪽입니다. 충분히 긴 원문 텍스트 20자 넘음.' }, { page: 3, text: '' }];
+    var afterApply = HK.applyOcrPage(pgBase, 1, '  제1장 감사 목적\n\n\n본문  ', { engine: 'vision', model: 'gpt-6-luna', at: 123 });
+    ok('OCR 반영: 1쪽 텍스트 + ocr:true + 메타', afterApply[0].text === '제1장 감사 목적\n\n본문' && afterApply[0].ocr === true && afterApply[0].ocrEngine === 'vision' && afterApply[0].ocrModel === 'gpt-6-luna' && afterApply[0].ocrAt === 123, JSON.stringify(afterApply[0]));
+    ok('OCR 반영: 다른 쪽은 그대로', afterApply[1].text === pgBase[1].text && afterApply[2].text === '' && afterApply[2].ocr === undefined);
+    ok('OCR 반영: 원본 배열 불변', pgBase[0].text === '' && pgBase[0].ocr === undefined);
+    var afterBlank = HK.applyOcrPage(pgBase, 3, '', { engine: 'vision', model: 'gpt-6-luna' });
+    ok('OCR 반영: 빈 쪽 결과도 ocr 완료 표시', afterBlank[2].ocr === true && afterBlank[2].text === '');
+
+    var cacheRecs = [
+      { page: 1, text: '캐시에서 복구한 1쪽 텍스트입니다.', engine: 'vision', model: 'gpt-6-luna', at: 1000 },
+      { page: 2, text: '캐시의 짧은 글자', engine: 'vision', model: 'gpt-6-luna', at: 1000 },
+      { page: 3, text: '', engine: 'vision', model: 'gpt-6-luna', at: 1000 }
+    ];
+    var merged = HK.mergeOcrCache(pgBase, cacheRecs);
+    ok('캐시병합: 빈 1쪽에 캐시 텍스트 적용 + ocr:true', merged[0].text === '캐시에서 복구한 1쪽 텍스트입니다.' && merged[0].ocr === true && merged[0].ocrEngine === 'vision');
+    ok('캐시병합: 이미 글자 있는 2쪽은 덮어쓰지 않음', merged[1].text === pgBase[1].text && merged[1].ocr === undefined);
+    ok('캐시병합: 빈 쪽 캐시(빈 문자열)도 ocr 완료로 표시', merged[2].ocr === true && merged[2].text === '');
+    var mergedAgain = HK.mergeOcrCache(merged, cacheRecs);
+    eq('캐시병합: 두 번 해도 동일(멱등)', mergedAgain.map(function (p) { return [p.text, !!p.ocr]; }), merged.map(function (p) { return [p.text, !!p.ocr]; }));
+    ok('캐시병합: 기록이 없으면 그대로', HK.mergeOcrCache(pgBase, []).every(function (p, i) { return p.text === pgBase[i].text; }));
+
     return { passed: passed, failed: failed, results: results };
   }
 

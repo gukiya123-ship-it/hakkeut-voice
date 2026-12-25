@@ -1,8 +1,8 @@
-/* 하끝 구술 퀴즈 core v1.0.0 — 화면과 무관한 순수 로직(단원 분할·검색·채점 JSON 파싱·FSRS·읽기·음성명령) */
+/* 하끝 구술 퀴즈 core v1.1.0 — 화면과 무관한 순수 로직(단원 분할·검색·채점 JSON 파싱·FSRS·읽기·음성명령·스캔PDF 감지·OCR 범위/병합/비용) */
 (function (root) {
   'use strict';
 
-  var VERSION = '1.0.0';
+  var VERSION = '1.1.0';
   var INTERVALS = [1, 3, 7, 14, 30];
   var DAY_MS = 24 * 60 * 60 * 1000;
   var AGAIN_MS = 10 * 60 * 1000;
@@ -699,6 +699,236 @@
     ];
   }
 
+  /* ---------------- 스캔 PDF 감지 · OCR (v1.1.0) ---------------- */
+  var MIN_PAGE_TEXT = 20;
+  var OCR_VIEW_MAX_SIDE = 1800;
+  var OCR_TOKEN_EST = { in: 1400, out: 1600 };
+  // APIMaster 실측 단가 ($/1M tokens): gpt-6-luna #275 $0.028/$0.1407, gpt-6.2-sol #392 $0.1073/$0.5366
+  var OCR_PRICE_PER_M = {
+    'gpt-6-luna': { in: 0.028, out: 0.1407 },
+    'gpt-6.2-sol': { in: 0.1073, out: 0.5366 }
+  };
+  var OCR_SECONDS_PER_PAGE = { 'gpt-6-luna': 9, 'gpt-6.2-sol': 14, tesseract: 5 };
+
+  function analyzeScanPages(pages) {
+    var list = (pages || []).filter(function (p) { return p && p.page != null; }).map(function (p) {
+      return { page: Number(p.page), text: String(p.text || ''), ocr: p.ocr === true };
+    }).sort(function (a, b) { return a.page - b.page; });
+    var pageCount = list.length;
+    var lowPages = [], needPages = [], totalChars = 0;
+    for (var i = 0; i < list.length; i++) {
+      var len = normalizeText(list[i].text).length;
+      totalChars += len;
+      if (len < MIN_PAGE_TEXT) {
+        lowPages.push(list[i].page);
+        if (!list[i].ocr) needPages.push(list[i].page);
+      }
+    }
+    // 텍스트가 아예 없거나(전체 < 20자) 절반을 넘는 쪽이 20자 미만이면 스캔 PDF로 본다
+    var scanned = pageCount > 0 && (lowPages.length === pageCount || (pageCount >= 2 && lowPages.length / pageCount > 0.5));
+    return {
+      pageCount: pageCount,
+      lowPages: lowPages,
+      needPages: needPages,
+      textPages: pageCount - lowPages.length,
+      scanPages: lowPages.length,
+      scanned: scanned,
+      totalChars: totalChars,
+      avgChars: pageCount ? Math.round(totalChars / pageCount) : 0
+    };
+  }
+
+  function summarizeOcr(pages) {
+    var info = analyzeScanPages(pages);
+    var done = 0;
+    (pages || []).forEach(function (p) { if (p && p.ocr === true) done++; });
+    return { pageCount: info.pageCount, ocrDone: done, remaining: info.needPages.length, lowPages: info.lowPages.length, textPages: info.textPages };
+  }
+
+  // "1-50" "31-40" "1,3,5-8" "1~50" "전체" → 쪽 번호 배열(자료 쪽수로 클램프)
+  function parsePageRangeInput(text, pageCount) {
+    pageCount = Number(pageCount) || 0;
+    var raw = String(text == null ? '' : text).trim();
+    if (!raw) return { ok: false, pages: [], error: '쪽 범위를 입력해 주세요. (예: 1-50)' };
+    if (/^(전체|모두|전부|all)$/i.test(raw)) {
+      var all = [];
+      for (var a = 1; a <= pageCount; a++) all.push(a);
+      return { ok: true, pages: all, error: '' };
+    }
+    var normalized = raw.replace(/[~–—∼]/g, '-');
+    var tokens = normalized.split(/[\s,，]+/).filter(Boolean);
+    if (!tokens.length) return { ok: false, pages: [], error: '쪽 범위를 입력해 주세요. (예: 1-50)' };
+    var set = {};
+    for (var i = 0; i < tokens.length; i++) {
+      var tok = tokens[i];
+      var m = /^(\d+)\s*-\s*(\d+)$/.exec(tok);
+      if (m) {
+        var s = parseInt(m[1], 10), e = parseInt(m[2], 10);
+        if (s > e) { var tmp = s; s = e; e = tmp; }
+        if (s > pageCount) return { ok: false, pages: [], error: '이 자료는 1~' + pageCount + '쪽까지 있어요.' };
+        if (s < 1) s = 1;
+        if (e > pageCount) e = pageCount;
+        for (var p = s; p <= e; p++) set[p] = 1;
+        continue;
+      }
+      if (/^\d+$/.test(tok)) {
+        var n = parseInt(tok, 10);
+        if (n < 1 || n > pageCount) return { ok: false, pages: [], error: '이 자료는 1~' + pageCount + '쪽까지 있어요. (' + tok + '쪽)' };
+        set[n] = 1;
+        continue;
+      }
+      return { ok: false, pages: [], error: '예: 1-50, 31-40, 1,3,5-8 형식으로 입력해 주세요.' };
+    }
+    var pages = Object.keys(set).map(Number).sort(function (x, y) { return x - y; });
+    if (!pages.length) return { ok: false, pages: [], error: '선택된 쪽이 없어요.' };
+    return { ok: true, pages: pages, error: '' };
+  }
+
+  // OCR이 필요한 쪽(20자 미만 · 아직 OCR 안 됨) 중 범위에 맞는 쪽만 고른다
+  function selectOcrPages(pages, opts) {
+    opts = opts || {};
+    var info = analyzeScanPages(pages);
+    var need = info.needPages;
+    var mode = opts.mode || 'all';
+    if (mode === 'all') return { ok: true, pages: need.slice(), error: '' };
+    if (mode === 'first30') {
+      return { ok: true, pages: need.filter(function (p) { return p <= 30; }), error: '' };
+    }
+    if (mode === 'custom') {
+      var pr = parsePageRangeInput(opts.custom, info.pageCount);
+      if (!pr.ok) return { ok: false, pages: [], error: pr.error };
+      var set = {};
+      pr.pages.forEach(function (p) { set[p] = 1; });
+      var picked = need.filter(function (p) { return set[p]; });
+      if (!picked.length) return { ok: false, pages: [], error: '선택한 범위에 OCR이 필요한 쪽이 없어요. (이미 글자가 있는 쪽이거나 범위 밖)' };
+      return { ok: true, pages: picked, error: '' };
+    }
+    return { ok: false, pages: [], error: '알 수 없는 범위 선택이에요.' };
+  }
+
+  function buildOcrMessages(pageNum, imageDataUrl) {
+    var prompt = '이 교재 페이지의 모든 한글/영문/번호/표/기호를 빠짐없이 원문 그대로 옮겨 적어줘. 요약·해설 금지.';
+    var sys = '너는 한국 회계감사 교재(하끝)의 스캔 페이지를 판독하는 OCR 엔진이다. 이미지에 실제로 보이는 글자만 빠짐없이 옮겨 적는다. 표는 행·열을 줄 단위로 풀어 쓰고, 문항 번호·보기 기호·쪽 번호·각주도 포함한다. 설명·인사말·마크다운 코드블록 없이 페이지 본문 텍스트만 출력한다.';
+    return [
+      { role: 'system', content: sys },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: '[' + pageNum + '쪽] ' + prompt },
+          { type: 'image_url', image_url: { url: String(imageDataUrl || ''), detail: 'high' } }
+        ]
+      }
+    ];
+  }
+
+  function normalizeOcrText(raw) {
+    var s = String(raw == null ? '' : raw);
+    s = s.replace(/^\s*```(?:text|txt|markdown|md|ocr)?\s*\n?/i, '').replace(/\n?```\s*$/i, '');
+    s = normalizeText(s);
+    if (!s) return '';
+    var lines = s.split('\n');
+    if (lines.length > 1) {
+      var first = lines[0].trim();
+      if (/^(다음은|아래는|이 페이지는).*(원문|내용|텍스트|글자)/.test(first) &&
+          /(:|입니다\.?|옮겼습니다\.?|옮긴 것입니다\.?|정리했습니다\.?)$/.test(first) && first.length < 80) {
+        lines.shift();
+        s = normalizeText(lines.join('\n'));
+      }
+    }
+    return s;
+  }
+
+  // PDF 쪽(pt) → OCR용 캔버스 크기: 긴 변 최대 1800px, 너무 작은 쪽은 키움
+  function computeRenderTarget(width, height, maxLongSide) {
+    maxLongSide = Number(maxLongSide) || OCR_VIEW_MAX_SIDE;
+    var w = Math.max(1, Number(width) || 1);
+    var h = Math.max(1, Number(height) || 1);
+    var longSide = Math.max(w, h);
+    var scale = maxLongSide / longSide;
+    if (longSide < 600) scale = 1200 / longSide;
+    scale = Math.min(scale, 4);
+    scale = Math.max(scale, 0.1);
+    scale = Math.round(scale * 1000) / 1000;
+    var outW = Math.max(1, Math.round(w * scale));
+    var outH = Math.max(1, Math.round(h * scale));
+    var maxOut = Math.max(outW, outH);
+    if (maxOut > maxLongSide) {
+      if (outW === maxOut) outW = maxLongSide; else outH = maxLongSide;
+    }
+    return { scale: scale, width: outW, height: outH };
+  }
+
+  function estimateOcrCost(pageCount, engine, model) {
+    var n = Math.max(0, Number(pageCount) || 0);
+    var eng = engine === 'tesseract' ? 'tesseract' : 'vision';
+    var m = model || 'gpt-6-luna';
+    if (eng === 'tesseract') {
+      var secT = n * OCR_SECONDS_PER_PAGE.tesseract;
+      return {
+        engine: eng, model: 'tesseract-kor+eng', pageCount: n, perPageUsd: 0, usd: 0,
+        inTokens: 0, outTokens: 0, minutes: Math.round(secT / 6) / 10
+      };
+    }
+    var price = OCR_PRICE_PER_M[m] || OCR_PRICE_PER_M['gpt-6.2-sol'];
+    var inTok = OCR_TOKEN_EST.in, outTok = OCR_TOKEN_EST.out;
+    var perPage = (inTok * price.in + outTok * price.out) / 1000000;
+    var secPerPage = OCR_SECONDS_PER_PAGE[m] || OCR_SECONDS_PER_PAGE['gpt-6.2-sol'];
+    var totalSec = Math.ceil(n / 3) * secPerPage;
+    return {
+      engine: eng, model: m, pageCount: n,
+      perPageUsd: Math.round(perPage * 1e8) / 1e8,
+      usd: Math.round(perPage * n * 1e8) / 1e8,
+      inTokens: inTok * n, outTokens: outTok * n,
+      minutes: Math.round(totalSec / 6) / 10
+    };
+  }
+
+  function ocrUsageCost(promptTokens, completionTokens, model) {
+    var price = OCR_PRICE_PER_M[model] || OCR_PRICE_PER_M['gpt-6.2-sol'];
+    var p = Math.max(0, Number(promptTokens) || 0);
+    var c = Math.max(0, Number(completionTokens) || 0);
+    return (p * price.in + c * price.out) / 1000000;
+  }
+
+  // OCR 결과를 페이지 배열에 반영(빈 쪽이어도 ocr 완료 표시)
+  function applyOcrPage(pages, pageNum, text, meta) {
+    var meta2 = meta || {};
+    var num = Number(pageNum);
+    var outText = normalizeText(text);
+    return (pages || []).map(function (p) {
+      if (!p || Number(p.page) !== num) return p;
+      var np = Object.assign({}, p, { text: outText, ocr: true });
+      if (meta2.engine) np.ocrEngine = meta2.engine;
+      if (meta2.model) np.ocrModel = meta2.model;
+      if (meta2.at) np.ocrAt = meta2.at;
+      return np;
+    });
+  }
+
+  // IndexedDB OCR 캐시(쪽별 기록)를 페이지 배열에 다시 합친다 — 이어하기·앱 재시작용
+  function mergeOcrCache(pages, records) {
+    var map = {};
+    (records || []).forEach(function (r) {
+      if (r && r.page != null) map[Number(r.page)] = r;
+    });
+    return (pages || []).map(function (p) {
+      if (!p) return p;
+      var r = map[Number(p.page)];
+      if (!r) return p;
+      var rt = normalizeText(r.text);
+      var pt = normalizeText(p.text);
+      if (p.ocr === true && pt.length >= rt.length) return p;
+      if (p.ocr === true || pt.length < MIN_PAGE_TEXT) {
+        var np = Object.assign({}, p, { text: rt, ocr: true });
+        if (r.engine) np.ocrEngine = r.engine;
+        if (r.model) np.ocrModel = r.model;
+        if (r.at) np.ocrAt = r.at;
+        return np;
+      }
+      return p;
+    });
+  }
+
   /* ---------------- 내장 샘플(직접 작성) ---------------- */
   function makeSampleDoc(now) {
     now = now || Date.now();
@@ -746,7 +976,21 @@
     buildQuestionMessages: buildQuestionMessages,
     buildGradingMessages: buildGradingMessages,
     makeSampleDoc: makeSampleDoc,
-    typeLabel: typeLabel
+    typeLabel: typeLabel,
+    MIN_PAGE_TEXT: MIN_PAGE_TEXT,
+    OCR_VIEW_MAX_SIDE: OCR_VIEW_MAX_SIDE,
+    OCR_PRICE_PER_M: OCR_PRICE_PER_M,
+    analyzeScanPages: analyzeScanPages,
+    summarizeOcr: summarizeOcr,
+    parsePageRangeInput: parsePageRangeInput,
+    selectOcrPages: selectOcrPages,
+    buildOcrMessages: buildOcrMessages,
+    normalizeOcrText: normalizeOcrText,
+    computeRenderTarget: computeRenderTarget,
+    estimateOcrCost: estimateOcrCost,
+    ocrUsageCost: ocrUsageCost,
+    applyOcrPage: applyOcrPage,
+    mergeOcrCache: mergeOcrCache
   };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

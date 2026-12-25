@@ -2,7 +2,7 @@
   "id": "/hakkeut-voice/",
   "name": "하끝 구술 퀴즈",
   "short_name": "하끝 퀴즈",
-  "description": "하끝 PDF를 올리면 단원별 구술 퀴즈·음성 문답·원문 대조 엄격 채점·읽어주기까지 해 주는 학습 앱",
+  "description": "하끝 PDF(스캔 PDF 자동 OCR 포함)를 올리면 단원별 구술 퀴즈·음성 문답·원문 대조 엄격 채점·읽어주기까지 해 주는 학습 앱",
   "lang": "ko",
   "dir": "ltr",
   "start_url": "./",

@@ -1,4 +1,4 @@
-/* 하끝 구술 퀴즈 v1.0.0 — 앱 로직 (PDF 추출·퀴즈·음성·채점·읽어주기·복습·설정) */
+/* 하끝 구술 퀴즈 v1.1.0 — 앱 로직 (PDF 추출·스캔PDF 자동 OCR·퀴즈·음성·채점·읽어주기·복습·설정) */
 (function () {
   'use strict';
 
@@ -6,11 +6,13 @@
   var pdfjsPromise = null;
   var PDFJS_URL = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.min.mjs';
   var PDFJS_WORKER = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.worker.min.mjs';
+  var TESSERACT_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js@7.0.0/dist/tesseract.min.js';
   var DB_NAME = 'hakkeut-voice';
-  var DB_VER = 1;
+  var DB_VER = 2;
   var LS_SETTINGS = 'hk.settings.v1';
   var LS_LASTDOC = 'hk.lastDoc.v1';
   var SPEEDS = [0.8, 1.0, 1.25, 1.5, 2.0];
+  var OCR_CONCURRENCY = 3;
   var SpeechRecognitionCtor = window.SpeechRecognition || window.webkitSpeechRecognition;
 
   var DEFAULT_SETTINGS = {
@@ -18,6 +20,8 @@
     apiKey: '',
     model: 'gpt-6.2-sol',
     fastModel: 'gpt-6-luna',
+    ocrModel: 'gpt-6-luna',
+    ocrEngine: 'vision',
     ttsEngine: 'web',
     webVoice: '',
     ttsModel: 'gpt-4o-mini-tts',
@@ -50,7 +54,12 @@
       speed: 1.0, repeat: false, token: 0, chapterId: null
     },
     rec: { mode: null, active: false, recog: null, mediaRecorder: null, stream: null, timer: null, whisper: false },
-    tts: { token: 0, audio: null, utterance: null }
+    tts: { token: 0, audio: null, utterance: null },
+    pdfDoc: null,
+    ocr: {
+      job: null, sheetDocId: null, pane: null, rangeMode: 'all', customRange: '',
+      refreshTimer: null, tessWorker: null, tessLoading: null
+    }
   };
 
   /* ---------------- 작은 도우미 ---------------- */
@@ -120,8 +129,7 @@
       }
     } catch (e) { /* ignore */ }
     return s;
-  }
-  function saveSettings() {
+  }  function saveSettings() {
     try { localStorage.setItem(LS_SETTINGS, JSON.stringify(state.settings)); } catch (e) { /* ignore */ }
     applyPrefs();
   }
@@ -143,6 +151,11 @@
         var db = req.result;
         if (!db.objectStoreNames.contains('docs')) db.createObjectStore('docs', { keyPath: 'id' });
         if (!db.objectStoreNames.contains('review')) db.createObjectStore('review', { keyPath: 'id' });
+        if (!db.objectStoreNames.contains('pdfs')) db.createObjectStore('pdfs', { keyPath: 'id' });
+        if (!db.objectStoreNames.contains('ocr')) {
+          var ocr = db.createObjectStore('ocr', { keyPath: 'key' });
+          ocr.createIndex('docId', 'docId', { unique: false });
+        }
       };
       req.onsuccess = function () { resolve(req.result); };
       req.onerror = function () { reject(req.error || new Error('IndexedDB 오류')); };
@@ -155,6 +168,16 @@
         var tx = db.transaction(store, 'readonly');
         var req = tx.objectStore(store).getAll();
         req.onsuccess = function () { resolve(req.result || []); };
+        req.onerror = function () { reject(req.error); };
+      });
+    });
+  }
+  function idbGet(store, key) {
+    return openDB().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var tx = db.transaction(store, 'readonly');
+        var req = tx.objectStore(store).get(key);
+        req.onsuccess = function () { resolve(req.result || null); };
         req.onerror = function () { reject(req.error); };
       });
     });
@@ -174,6 +197,21 @@
       return new Promise(function (resolve, reject) {
         var tx = db.transaction(store, 'readwrite');
         tx.objectStore(store).delete(key);
+        tx.oncomplete = function () { resolve(); };
+        tx.onerror = function () { reject(tx.error); };
+      });
+    });
+  }
+  function idbDelByIndex(store, indexName, value) {
+    return openDB().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var tx = db.transaction(store, 'readwrite');
+        var idx = tx.objectStore(store).index(indexName);
+        var req = idx.openCursor(IDBKeyRange.only(value));
+        req.onsuccess = function () {
+          var cur = req.result;
+          if (cur) { cur.delete(); cur.continue(); }
+        };
         tx.oncomplete = function () { resolve(); };
         tx.onerror = function () { reject(tx.error); };
       });
@@ -283,8 +321,10 @@
 
   function extractPdf(file, onProgress) {
     return getPdfJs().then(function (pdfjs) {
+      var bytes = null;
       return file.arrayBuffer().then(function (buf) {
-        return pdfjs.getDocument({ data: buf }).promise;
+        bytes = new Uint8Array(buf); // 보관용 원본(IndexedDB 저장 → 나중에 이어서 OCR)
+        return pdfjs.getDocument({ data: bytes.slice(0) }).promise;
       }).then(function (pdf) {
         var pages = [];
         var chain = Promise.resolve();
@@ -324,9 +364,23 @@
             }
             return { pages: pages, outline: outline };
           });
+        }).then(function (out) {
+          return { pages: out.pages, outline: out.outline, bytes: bytes, pdf: pdf };
         });
       });
     });
+  }
+
+  function savePdfRecord(doc, file, bytes) {
+    try {
+      var blob = new Blob([bytes], { type: 'application/pdf' });
+      return idbPut('pdfs', { id: doc.id, name: file.name, size: blob.size, data: blob, savedAt: Date.now() })
+        .then(function () { doc.pdfStored = true; return saveDoc(doc); })
+        .catch(function (e) { console.warn('PDF 원본 저장 실패', e); doc.pdfStored = false; return saveDoc(doc); });
+    } catch (e) {
+      doc.pdfStored = false;
+      return saveDoc(doc);
+    }
   }
 
   function handlePdfUpload(files) {
@@ -341,10 +395,10 @@
           setStatus(statusEl, '<span class="spinner"></span>' + esc(file.name) + ' 읽는 중… ' + cur + '/' + total + '쪽');
         }).then(function (res) {
           var pages = res.pages || [];
-          var hasText = pages.some(function (p) { return p.text && p.text.trim().length > 0; });
           if (!pages.length) throw new Error('쪽이 비어 있어요');
-          if (!hasText) throw new Error('텍스트를 뽑지 못했어요. 스캔 이미지 PDF는 글자가 없어 OCR이 필요해요.');
-          var chapters = HK.detectChapters(pages, res.outline && res.outline.length >= 2 ? res.outline : null);
+          var outline = res.outline && res.outline.length >= 2 ? res.outline : null;
+          var scanInfo = HK.analyzeScanPages(pages);
+          var chapters = HK.detectChapters(pages, outline);
           chapters.forEach(function (c, i) { c.id = uid('ch'); });
           var doc = {
             id: uid('doc'),
@@ -353,14 +407,30 @@
             pageCount: pages.length,
             pages: pages,
             chapters: chapters,
-            outline: res.outline || []
+            outline: res.outline || [],
+            scan: scanInfo.scanned,
+            chaptersAuto: true,
+            pdfStored: false
           };
           return idbPut('docs', doc).then(function () {
+            state.pdfDoc = { docId: doc.id, pdf: res.pdf };
+            return savePdfRecord(doc, file, res.bytes);
+          }).then(function () {
             state.docs.push(doc);
             return selectDoc(doc.id);
           }).then(function () {
-            setStatus(statusEl, '✅ ' + esc(doc.name) + ' 저장 완료 — ' + doc.pageCount + '쪽 · 단원 ' + doc.chapters.length + '개', 'ok');
-            toast(doc.name + ' 추가됨');
+            if (scanInfo.scanned) {
+              // v1.0.0의 텍스트 없음 에러 대신 → OCR 안내 시트(원탭 시작)
+              setStatus(statusEl, '📷 <b>스캔 PDF 감지</b> — 총 ' + doc.pageCount + '쪽 · 글자가 없는 쪽 ' + scanInfo.lowPages.length + '쪽 · OCR로 텍스트를 추출해 보세요', 'warn');
+              toast('스캔 PDF 감지 — OCR로 텍스트 추출');
+              openOcrSheet(doc.id);
+            } else if (scanInfo.needPages.length) {
+              setStatus(statusEl, '✅ ' + esc(doc.name) + ' 저장 완료 — ' + doc.pageCount + '쪽 · 단원 ' + doc.chapters.length + '개 · 스캔 쪽 ' + scanInfo.needPages.length + '개(자료 탭에서 OCR 가능)', 'ok');
+              toast(doc.name + ' 추가됨');
+            } else {
+              setStatus(statusEl, '✅ ' + esc(doc.name) + ' 저장 완료 — ' + doc.pageCount + '쪽 · 단원 ' + doc.chapters.length + '개', 'ok');
+              toast(doc.name + ' 추가됨');
+            }
           });
         }).catch(function (e) {
           setStatus(statusEl, '❌ ' + esc(file.name) + ' — ' + esc(e.message || String(e)), 'error');
@@ -457,13 +527,22 @@
       } else {
         dl.innerHTML = state.docs.map(function (d) {
           var cur = d.id === state.docId;
+          var sum = HK.summarizeOcr(d.pages);
+          var ocrBtn = '';
+          if (sum.remaining > 0 && d.pdfStored) {
+            ocrBtn = '<button type="button" class="btn soft small" data-ocr-doc="' + esc(d.id) + '">🔍 ' + (sum.ocrDone > 0 ? 'OCR 이어하기' : 'OCR') + '</button>';
+          }
+          var scanTag = '';
+          if (sum.remaining > 0) scanTag = ' · 스캔 ' + sum.remaining + '쪽' + (sum.ocrDone ? ' (완료 ' + sum.ocrDone + ')' : (d.pdfStored ? '' : ' · PDF 다시 올리면 OCR 가능'));
+          else if (sum.ocrDone > 0) scanTag = ' · OCR 완료 ' + sum.ocrDone + '쪽';
           return '<div class="doc-item' + (cur ? ' current' : '') + '" data-doc-id="' + esc(d.id) + '">' +
             '<div class="doc-top">' +
-            '<div class="doc-name">' + (d.sample ? '🧪 ' : '📄 ') + esc(d.name) + '</div>' +
+            '<div class="doc-name">' + (d.sample ? '🧪 ' : (d.scan ? '📷 ' : '📄 ')) + esc(d.name) + '</div>' +
             (cur ? '<span class="badge">사용 중</span>' : '<button type="button" class="btn soft small" data-use-doc="' + esc(d.id) + '">이 자료 사용</button>') +
+            ocrBtn +
             '<button type="button" class="btn ghost small danger" data-del-doc="' + esc(d.id) + '" aria-label="삭제">🗑</button>' +
             '</div>' +
-            '<div class="doc-sub">' + d.pageCount + '쪽 · 단원 ' + d.chapters.length + '개 · ' + new Date(d.createdAt).toLocaleDateString('ko-KR') + '</div>' +
+            '<div class="doc-sub">' + d.pageCount + '쪽 · 단원 ' + d.chapters.length + '개 · ' + new Date(d.createdAt).toLocaleDateString('ko-KR') + scanTag + '</div>' +
             '</div>';
         }).join('');
       }
@@ -555,11 +634,15 @@
     var doc = docById(id); if (!doc) return;
     if (!confirm('“' + doc.name + '” 자료와 이 자료의 복습 기록을 지울까요?')) return;
     var wasCurrent = id === state.docId;
+    if (state.ocr.job && state.ocr.job.docId === id) cancelOcrJob(id);
+    if (state.pdfDoc && state.pdfDoc.docId === id) state.pdfDoc = null;
     idbDel('docs', id).then(function () {
       state.docs = state.docs.filter(function (d) { return d.id !== id; });
       var related = state.reviews.filter(function (r) { return r.docId === id; });
       return Promise.all(related.map(function (r) { return idbDel('review', r.id); })).then(function () {
         state.reviews = state.reviews.filter(function (r) { return r.docId !== id; });
+        return Promise.all([idbDel('pdfs', id).catch(function () {}), idbDelByIndex('ocr', 'docId', id).catch(function () {})]);
+      }).then(function () {
         if (!state.docs.length) {
           var sample = HK.makeSampleDoc();
           return idbPut('docs', sample).then(function () { state.docs.push(sample); });
@@ -569,6 +652,744 @@
       if (wasCurrent) return selectDoc(state.docs[0].id);
       renderDocs(); renderDocSelectors(); renderReview();
       toast('자료를 지웠어요');
+    });
+  }
+
+  /* ================================================================
+     스캔 PDF · OCR (v1.1.0) — AI 비전 OCR(APIMaster) / Tesseract.js
+  ================================================================ */
+  function sheetDoc() { return docById(state.ocr.sheetDocId) || null; }
+  function fmtUsd(usd) {
+    var n = Math.max(0, Number(usd) || 0);
+    if (n === 0) return '$0';
+    if (n < 0.01) return '$' + n.toFixed(4);
+    if (n < 1) return '$' + n.toFixed(3);
+    return '$' + n.toFixed(2);
+  }
+  function fmtMinutes(min) {
+    var m = Math.max(0, Number(min) || 0);
+    if (m <= 0) return '-';
+    if (m < 1) return '1분 미만';
+    if (m < 60) return '약 ' + Math.round(m) + '분';
+    var h = Math.floor(m / 60), r = Math.round(m % 60);
+    return '약 ' + h + '시간' + (r ? ' ' + r + '분' : '');
+  }
+  function fmtElapsed(ms) {
+    var s = Math.round((ms || 0) / 1000);
+    if (s < 60) return s + '초';
+    return Math.floor(s / 60) + '분 ' + (s % 60) + '초';
+  }
+  function delay(ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); }
+
+  /* ---------------- PDF 원본 로드(IndexedDB) ---------------- */
+  function getPdfDoc(doc) {
+    if (state.pdfDoc && state.pdfDoc.docId === doc.id) return Promise.resolve(state.pdfDoc.pdf);
+    return idbGet('pdfs', doc.id).then(function (rec) {
+      if (!rec || !rec.data) throw new Error('PDF 원본이 저장되어 있지 않아 이어서 OCR할 수 없어요. PDF 파일을 다시 올려 주세요.');
+      return rec.data.arrayBuffer().then(function (buf) {
+        return getPdfJs().then(function (pdfjs) {
+          return pdfjs.getDocument({ data: new Uint8Array(buf) }).promise;
+        });
+      });
+    }).then(function (pdf) {
+      state.pdfDoc = { docId: doc.id, pdf: pdf };
+      return pdf;
+    });
+  }
+
+  /* ---------------- 페이지 렌더(긴 변 1800px) + 대비/선명도 보정 ---------------- */
+  function enhanceCanvas(ctx, w, h) {
+    try {
+      var img = ctx.getImageData(0, 0, w, h);
+      var d = img.data;
+      var src = new Uint8ClampedArray(d);
+      var contrast = 1.18, sharp = 0.5;
+      var rowBytes = w * 4;
+      for (var y = 0; y < h; y++) {
+        var row = y * rowBytes;
+        var up = y > 0 ? row - rowBytes : row;
+        var dn = y < h - 1 ? row + rowBytes : row;
+        for (var x = 0; x < w; x++) {
+          var i = row + x * 4;
+          var l = x > 0 ? i - 4 : i;
+          var r = x < w - 1 ? i + 4 : i;
+          var lc = 0.299 * src[i] + 0.587 * src[i + 1] + 0.114 * src[i + 2];
+          var lu = 0.299 * src[up + x * 4] + 0.587 * src[up + x * 4 + 1] + 0.114 * src[up + x * 4 + 2];
+          var ld = 0.299 * src[dn + x * 4] + 0.587 * src[dn + x * 4 + 1] + 0.114 * src[dn + x * 4 + 2];
+          var ll = 0.299 * src[l] + 0.587 * src[l + 1] + 0.114 * src[l + 2];
+          var lr = 0.299 * src[r] + 0.587 * src[r + 1] + 0.114 * src[r + 2];
+          var delta = (lc - (lu + ld + ll + lr) / 4) * sharp;
+          d[i] = (src[i] + delta - 128) * contrast + 128;
+          d[i + 1] = (src[i + 1] + delta - 128) * contrast + 128;
+          d[i + 2] = (src[i + 2] + delta - 128) * contrast + 128;
+        }
+      }
+      ctx.putImageData(img, 0, 0);
+    } catch (e) { /* 보정 실패해도 원본으로 OCR */ }
+  }
+
+  function renderPageCanvas(pdf, pageNum) {
+    return pdf.getPage(pageNum).then(function (page) {
+      var base = page.getViewport({ scale: 1 });
+      var target = HK.computeRenderTarget(base.width, base.height, HK.OCR_VIEW_MAX_SIDE);
+      var viewport = page.getViewport({ scale: target.scale });
+      var canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.floor(viewport.width));
+      canvas.height = Math.max(1, Math.floor(viewport.height));
+      var ctx = canvas.getContext('2d', { willReadFrequently: true });
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      return page.render({ canvasContext: ctx, viewport: viewport }).promise.then(function () {
+        enhanceCanvas(ctx, canvas.width, canvas.height);
+        try { page.cleanup(); } catch (e) { /* ignore */ }
+        return canvas;
+      });
+    });
+  }
+
+  /* ---------------- AI 비전 OCR (APIMaster) ---------------- */
+  function callVisionOcr(pageNum, dataUrl, model) {
+    var key = apiKey();
+    if (!key) return Promise.reject(new Error('설정에서 APIMaster API 키를 먼저 입력해 주세요.'));
+    var body = {
+      model: model || state.settings.ocrModel || 'gpt-6-luna',
+      messages: HK.buildOcrMessages(pageNum, dataUrl),
+      temperature: 0,
+      max_tokens: 4096
+    };
+    var ctrl = new AbortController();
+    var timer = setTimeout(function () { ctrl.abort(); }, 120000);
+    return fetch(apiBase() + '/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
+      body: JSON.stringify(body),
+      signal: ctrl.signal
+    }).then(function (res) {
+      return res.text().then(function (txt) {
+        clearTimeout(timer);
+        var data = null;
+        try { data = JSON.parse(txt); } catch (e) { /* ignore */ }
+        if (!res.ok) {
+          var msg = data && data.error ? (data.error.message || JSON.stringify(data.error)) : txt.slice(0, 200);
+          var err = new Error('API ' + res.status + ': ' + msg);
+          err.status = res.status;
+          throw err;
+        }
+        var choice = data && data.choices && data.choices[0];
+        if (!choice || !choice.message) { var e2 = new Error('AI가 빈 응답을 보냈어요.'); e2.status = 0; throw e2; }
+        var content = choice.message.content;
+        if (Array.isArray(content)) content = content.map(function (c) { return c && (c.text || c.content) || ''; }).join('');
+        return { text: HK.normalizeOcrText(String(content || '')), usage: data.usage || null };
+      });
+    }).catch(function (e) {
+      clearTimeout(timer);
+      if (e && e.name === 'AbortError') { var te = new Error('응답 시간 초과 (120초)'); te.status = 0; throw te; }
+      throw e;
+    });
+  }
+
+  /* ---------------- Tesseract.js (무료·로컬) ---------------- */
+  function loadTesseract() {
+    if (window.Tesseract) return Promise.resolve(window.Tesseract);
+    if (!state.ocr.tessLoading) {
+      state.ocr.tessLoading = new Promise(function (resolve, reject) {
+        var s = document.createElement('script');
+        s.src = TESSERACT_URL;
+        s.async = true;
+        s.onload = function () {
+          if (window.Tesseract) resolve(window.Tesseract);
+          else { state.ocr.tessLoading = null; reject(new Error('Tesseract.js를 불러오지 못했어요.')); }
+        };
+        s.onerror = function () {
+          state.ocr.tessLoading = null;
+          reject(new Error('Tesseract.js를 불러오지 못했어요. 인터넷 연결을 확인해 주세요.'));
+        };
+        document.head.appendChild(s);
+      });
+    }
+    return state.ocr.tessLoading;
+  }
+  function getTessWorker() {
+    if (state.ocr.tessWorker) return Promise.resolve(state.ocr.tessWorker);
+    return loadTesseract().then(function (T) {
+      return T.createWorker('kor+eng', 1, {
+        logger: function (m) {
+          var job = state.ocr.job;
+          if (job && m) {
+            if (m.status) job.tessStatus = m.status;
+            if (typeof m.progress === 'number') job.tessProgress = m.progress;
+          }
+        }
+      });
+    }).then(function (w) { state.ocr.tessWorker = w; return w; });
+  }
+  function callTesseractOcr(canvas) {
+    return getTessWorker().then(function (w) {
+      return w.recognize(canvas).then(function (res) {
+        var text = res && res.data && res.data.text ? res.data.text : '';
+        return { text: HK.normalizeOcrText(text), usage: null };
+      });
+    });
+  }
+  function terminateTessWorker() {
+    var w = state.ocr.tessWorker;
+    state.ocr.tessWorker = null;
+    if (w) { try { w.terminate(); } catch (e) { /* ignore */ } }
+  }
+
+  /* ---------------- OCR 작업(동시성 3 · 실패 재시도 1회 · 일시정지/이어하기) ---------------- */
+  function processedCount(job) { return job.done + job.failed; }
+  function waitingCount(job) { return job.pending.length + job.inFlight; }
+
+  function startOcrJob(docId, opts) {
+    opts = opts || {};
+    var doc = docById(docId);
+    if (!doc) return null;
+    if (state.ocr.job && !state.ocr.job.finished) {
+      toast('이미 OCR이 진행 중이에요');
+      return state.ocr.job;
+    }
+    var pages = (opts.pages || []).slice();
+    if (!pages.length) { toast('OCR할 쪽이 없어요'); return null; }
+    var engine = opts.engine === 'tesseract' ? 'tesseract' : 'vision';
+    var model = engine === 'vision' ? (opts.model || state.settings.ocrModel || 'gpt-6-luna') : 'tesseract-kor+eng';
+    if (engine === 'vision' && !apiKey()) { toast('설정에서 APIMaster API 키를 넣거나 무료 Tesseract를 골라줘'); return null; }
+    var job = {
+      docId: doc.id, docName: doc.name, engine: engine, model: model,
+      pending: pages, total: pages.length, done: 0, failed: 0, failedPages: [],
+      inFlight: 0, running: true, paused: false, finished: false, cancelled: false,
+      startedAt: Date.now(), endedAt: 0,
+      usage: { prompt: 0, completion: 0 }, usagePages: 0, costUsd: 0, secPerPage: [],
+      lastError: '', lastErrorStatus: 0, abortError: '', rangeLabel: opts.rangeLabel || '',
+      tessStatus: '', tessProgress: null, tessTimer: null
+    };
+    state.ocr.job = job;
+    state.settings.ocrEngine = engine;
+    if (engine === 'vision') state.settings.ocrModel = model;
+    try { localStorage.setItem(LS_SETTINGS, JSON.stringify(state.settings)); } catch (e) { /* ignore */ }
+    if (engine === 'tesseract') {
+      job.tessTimer = setInterval(function () {
+        if (state.ocr.job === job && !job.finished) { updateOcrMini(); updateOcrProgressPane(job); }
+      }, 800);
+    }
+    showOcrProgressPane(job);
+    runOcrWorkers(job);
+    return job;
+  }
+
+  function runOcrWorkers(job) {
+    var doc = docById(job.docId);
+    if (!doc) { finishOcrJob(job); return; }
+    job.running = true;
+    var prep = getPdfDoc(doc).then(function (pdf) {
+      if (job.engine === 'tesseract') return getTessWorker().then(function () { return pdf; });
+      return pdf;
+    });
+    prep.then(function (pdf) {
+      if (job.cancelled || job.abortError) { finishOcrJob(job); return; }
+      if (job.paused) { job.running = false; updateOcrUIForJob(job); return; }
+      var concurrency = job.engine === 'tesseract' ? 1 : OCR_CONCURRENCY;
+      var n = Math.min(concurrency, job.pending.length);
+      var workers = [];
+      for (var i = 0; i < n; i++) workers.push(ocrWorkerLoop(job, pdf));
+      return Promise.all(workers);
+    }).then(function () {
+      if (job.finished) return;
+      if (job.cancelled || job.abortError) { finishOcrJob(job); return; }
+      if (job.paused) { job.running = false; updateOcrUIForJob(job); return; }
+      if (job.pending.length === 0) { finishOcrJob(job); return; }
+      runOcrWorkers(job);
+    }).catch(function (e) {
+      job.abortError = e && e.message ? e.message : String(e);
+      finishOcrJob(job);
+    });
+    updateOcrUIForJob(job);
+  }
+
+  function ocrWorkerLoop(job, pdf) {
+    function next() {
+      if (job.cancelled || job.paused || job.abortError || job.finished) return Promise.resolve();
+      if (!job.pending.length) return Promise.resolve();
+      var pageNum = job.pending.shift();
+      job.inFlight++;
+      updateOcrUIForJob(job);
+      return ocrOnePage(job, pdf, pageNum).then(function (res) {
+        job.inFlight--;
+        var doc = docById(job.docId);
+        if (res.ok && doc && !job.cancelled) {
+          job.done++;
+          job.costUsd += res.cost || 0;
+          if (res.usage) {
+            job.usage.prompt += res.usage.prompt || 0;
+            job.usage.completion += res.usage.completion || 0;
+            job.usagePages++;
+          }
+          if (res.ms) job.secPerPage.push(res.ms / 1000);
+          doc.pages = HK.applyOcrPage(doc.pages, pageNum, res.text, { engine: job.engine, model: job.model, at: Date.now() });
+          idbPut('ocr', {
+            key: job.docId + '#' + pageNum, docId: job.docId, page: pageNum, text: res.text,
+            engine: job.engine, model: job.model, at: Date.now(), ms: Math.round(res.ms || 0)
+          }).catch(function () {});
+          job.savedSince = (job.savedSince || 0) + 1;
+          if (job.savedSince >= 3) { job.savedSince = 0; saveDoc(doc).catch(function () {}); }
+          scheduleOcrRefresh(job.docId);
+        } else if (!res.ok && !res.cancelled && !job.cancelled) {
+          job.failed++;
+          job.failedPages.push(pageNum);
+          job.lastError = res.error || '알 수 없는 오류';
+          if (res.status) job.lastErrorStatus = res.status;
+          if (res.status === 401 || res.status === 403) job.abortError = res.error || 'API 키·모델 권한 오류';
+        }
+        updateOcrUIForJob(job);
+        return next();
+      });
+    }
+    return next();
+  }
+
+  function ocrOnePage(job, pdf, pageNum) {
+    var t0 = Date.now();
+    return renderPageCanvas(pdf, pageNum).then(function (canvas) {
+      if (job.engine === 'tesseract') {
+        var tAttempts = 0;
+        function tryTess() {
+          tAttempts++;
+          return callTesseractOcr(canvas).then(function (r) {
+            return { ok: true, text: r.text, usage: null, cost: 0, ms: Date.now() - t0 };
+          }).catch(function (e) {
+            var err = e && e.message ? e.message : String(e);
+            if (/Tesseract\.js를 불러오지/.test(err)) return { ok: false, error: err, status: 0, ms: Date.now() - t0 };
+            if (tAttempts < 2 && !job.abortError) return delay(700).then(tryTess);
+            return { ok: false, error: err, status: 0, ms: Date.now() - t0 };
+          });
+        }
+        return tryTess();
+      }
+      var dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+      var attempts = 0;
+      function tryVision() {
+        attempts++;
+        return callVisionOcr(pageNum, dataUrl, job.model).then(function (r) {
+          var usage = null, cost = 0;
+          if (r.usage && (r.usage.prompt_tokens != null || r.usage.completion_tokens != null)) {
+            usage = { prompt: Number(r.usage.prompt_tokens) || 0, completion: Number(r.usage.completion_tokens) || 0 };
+            cost = HK.ocrUsageCost(usage.prompt, usage.completion, job.model);
+          } else {
+            cost = HK.estimateOcrCost(1, 'vision', job.model).usd;
+          }
+          return { ok: true, text: r.text, usage: usage, cost: cost, ms: Date.now() - t0 };
+        }).catch(function (e) {
+          var status = e && e.status ? e.status : 0;
+          var err = e && e.message ? e.message : String(e);
+          var authErr = status === 401 || status === 403;
+          if (!authErr && attempts < 2 && !job.abortError) return delay(900).then(tryVision);
+          return { ok: false, error: err, status: status, ms: Date.now() - t0 };
+        });
+      }
+      return tryVision();
+    }).catch(function (e) {
+      return { ok: false, error: (e && e.message) || String(e), status: 0, ms: Date.now() - t0 };
+    });
+  }
+
+  function finishOcrJob(job) {
+    if (job.finished) return;
+    job.finished = true;
+    job.running = false;
+    job.endedAt = Date.now();
+    if (job.tessTimer) { clearInterval(job.tessTimer); job.tessTimer = null; }
+    if (job.engine === 'tesseract') terminateTessWorker();
+    var doc = docById(job.docId);
+    if (doc) {
+      saveDoc(doc).catch(function () {});
+      scheduleOcrRefresh(job.docId, true);
+    }
+    updateOcrUIForJob(job);
+    updateOcrProgressPane(job);
+    if (doc && !job.cancelled) {
+      var sum = HK.summarizeOcr(doc.pages);
+      if (job.abortError) toast('OCR 중단 — ' + job.abortError, 4000);
+      else if (job.failed) toast('OCR ' + job.done + '쪽 완료 · ' + job.failed + '쪽 실패', 3600);
+      else if (sum.remaining > 0) toast('OCR ' + job.done + '쪽 완료 — 남은 ' + sum.remaining + '쪽은 이어서 할 수 있어요', 3600);
+      else toast('✅ OCR 완료 — ' + job.done + '쪽 텍스트 추출', 3200);
+    }
+  }
+
+  function toggleOcrPause() {
+    var job = state.ocr.job;
+    if (!job || job.finished) return;
+    if (job.paused) {
+      job.paused = false;
+      updateOcrUIForJob(job);
+      runOcrWorkers(job);
+    } else {
+      job.paused = true;
+      var doc = docById(job.docId);
+      if (doc) saveDoc(doc).catch(function () {});
+      updateOcrUIForJob(job);
+    }
+  }
+
+  function cancelOcrJob(docId) {
+    var job = state.ocr.job;
+    if (!job || job.finished) return;
+    if (docId && job.docId !== docId) return;
+    job.cancelled = true;
+    job.finished = true;
+    job.running = false;
+    job.endedAt = Date.now();
+    job.pending = [];
+    if (job.tessTimer) { clearInterval(job.tessTimer); job.tessTimer = null; }
+    if (job.engine === 'tesseract') terminateTessWorker();
+    updateOcrUIForJob(job);
+  }
+
+  function retryFailedOcr() {
+    var job = state.ocr.job;
+    if (!job || !job.failedPages || !job.failedPages.length) return;
+    var doc = docById(job.docId);
+    if (!doc) return;
+    var pages = job.failedPages.slice().filter(function (p) {
+      for (var i = 0; i < doc.pages.length; i++) if (doc.pages[i].page === p) return !doc.pages[i].ocr;
+      return false;
+    });
+    if (!pages.length) { toast('다시 시도할 실패 쪽이 없어요'); return; }
+    var engine = job.engine, model = job.model;
+    state.ocr.job = null;
+    startOcrJob(doc.id, { engine: engine, model: model, pages: pages, rangeLabel: '실패한 쪽 다시 시도' });
+  }
+
+  /* ---------------- 앞쪽 완료분부터 바로 단원 인식/읽기 반영 ---------------- */
+  function scheduleOcrRefresh(docId, immediate) {
+    if (state.ocr.refreshTimer) clearTimeout(state.ocr.refreshTimer);
+    state.ocr.refreshTimer = setTimeout(function () {
+      state.ocr.refreshTimer = null;
+      refreshDocAfterOcr(docId);
+    }, immediate ? 0 : 450);
+  }
+
+  function refreshDocAfterOcr(docId) {
+    var doc = docById(docId);
+    if (!doc) return;
+    if (doc.chaptersAuto !== false) {
+      var outline = doc.outline && doc.outline.length >= 2 ? doc.outline : null;
+      var chs = HK.detectChapters(doc.pages, outline);
+      var old = doc.chapters || [];
+      chs.forEach(function (c) {
+        var keep = null;
+        for (var i = 0; i < old.length; i++) if (old[i].startPage === c.startPage) { keep = old[i]; break; }
+        c.id = keep ? keep.id : uid('ch');
+      });
+      var sig = function (list) { return JSON.stringify(list.map(function (c) { return [c.id, c.title, c.startPage, c.endPage]; })); };
+      var changed = sig(chs) !== sig(old);
+      if (changed) {
+        doc.chapters = chs;
+        saveDoc(doc).catch(function () {});
+        if (doc.id === state.docId) {
+          if (!state.chapterId || !chapterById(doc, state.chapterId)) state.chapterId = doc.chapters[0] ? doc.chapters[0].id : null;
+          renderDocSelectors();
+          renderDocs();
+          renderReview();
+          if (!state.reader.playing) {
+            var ridx = state.reader.idx || 0;
+            state.reader.chapterId = null;
+            loadReader(state.chapterId, ridx);
+          }
+          updateOcrMini();
+        }
+      } else if (doc.id === state.docId) {
+        renderDocs();
+      }
+    } else if (doc.id === state.docId) {
+      renderDocs();
+    }
+  }
+
+  /* ---------------- OCR UI ---------------- */
+  function updateOcrMini() {
+    var el = $('#ocrMini'), job = state.ocr.job;
+    if (!el) return;
+    if (!job || job.finished || (!job.running && !job.paused)) { el.hidden = true; return; }
+    var proc = processedCount(job), total = job.total, pct = total ? Math.round(proc / total * 100) : 0;
+    el.hidden = false;
+    el.innerHTML = '<span class="ocr-mini-ico">' + (job.paused ? '⏸' : '🔍') + '</span>' +
+      '<span class="ocr-mini-text"><b>OCR ' + proc + ' / ' + total + '쪽</b>' +
+      '<span class="ocr-mini-bar"><i style="width:' + pct + '%"></i></span></span>' +
+      '<span class="ocr-mini-meta">' + (job.paused ? '일시정지됨 · 탭해서 이어하기' : ('예상 비용 ' + (job.engine === 'tesseract' ? '무료' : fmtUsd(job.costUsd)))) + '</span>';
+  }
+
+  function ocrJobEta(job) {
+    if (job.finished) return 0;
+    var conc = job.engine === 'tesseract' ? 1 : OCR_CONCURRENCY;
+    var avg = job.secPerPage.length ? job.secPerPage.reduce(function (a, b) { return a + b; }, 0) / job.secPerPage.length : 0;
+    if (!avg) {
+      var est = HK.estimateOcrCost(job.total, job.engine, job.model);
+      avg = (est.minutes * 60) / Math.max(1, Math.ceil(job.total / conc));
+    }
+    var sec = Math.ceil(job.pending.length / conc) * avg;
+    return sec / 60;
+  }
+
+  function updateOcrProgressPane(job) {
+    job = job || state.ocr.job;
+    if (!job || state.ocr.pane !== 'progress') return;
+    var jdoc = docById(job.docId);
+    if (jdoc) setOcrSheetTitle(jdoc);
+    var proc = processedCount(job), total = job.total, pct = total ? Math.round(proc / total * 100) : 0;
+    var bar = $('#ocrProgBar'); if (bar) bar.style.width = pct + '%';
+    var cnt = $('#ocrProgCount'); if (cnt) cnt.textContent = proc + ' / ' + total + '쪽';
+    var pc = $('#ocrProgPct'); if (pc) pc.textContent = pct + '%';
+    var costEl = $('#ocrProgCost');
+    if (costEl) {
+      if (job.engine === 'tesseract') costEl.textContent = '무료 (로컬 처리)';
+      else costEl.textContent = '예상 비용 ' + fmtUsd(job.costUsd) + ' / 총 ' + fmtUsd(HK.estimateOcrCost(total, job.engine, job.model).usd);
+    }
+    var timeEl = $('#ocrProgTime');
+    if (timeEl) timeEl.textContent = job.finished ? ('걸린 시간 ' + fmtElapsed(job.endedAt - job.startedAt)) : (job.paused ? '일시정지됨' : ('남은 시간 ' + fmtMinutes(ocrJobEta(job))));
+    var d = $('#ocrProgDone'); if (d) d.textContent = String(job.done);
+    var w = $('#ocrProgWait'); if (w) w.textContent = String(waitingCount(job));
+    var f = $('#ocrProgFail'); if (f) f.textContent = String(job.failed);
+    var meta = $('#ocrProgMeta');
+    if (meta) meta.textContent = (job.docName || '') + ' · ' + (job.engine === 'tesseract' ? 'Tesseract.js (kor+eng)' : ('AI 비전 OCR · ' + job.model)) + (job.rangeLabel ? ' · ' + job.rangeLabel : '');
+    var stage = $('#ocrProgStage');
+    if (stage) {
+      if (job.engine === 'tesseract' && !job.finished) {
+        stage.hidden = false;
+        stage.textContent = '🧩 ' + (job.tessStatus || 'Tesseract 준비 중') + (job.tessProgress != null ? ' ' + Math.round(job.tessProgress * 100) + '%' : '');
+      } else stage.hidden = true;
+    }
+    var pauseBtn = $('#btnOcrPause');
+    if (pauseBtn) {
+      pauseBtn.hidden = job.finished;
+      pauseBtn.textContent = job.paused ? '▶ 이어하기' : '⏸ 일시정지';
+      pauseBtn.disabled = !!job.abortError;
+    }
+    var hideBtn = $('#btnOcrHide'); if (hideBtn) hideBtn.textContent = job.finished ? '닫기' : '숨기기 (계속 진행)';
+    var retryBtn = $('#btnOcrRetryFailed');
+    if (retryBtn) {
+      var canRetry = job.finished && job.failedPages && job.failedPages.length > 0 && !job.cancelled;
+      retryBtn.hidden = !canRetry;
+      retryBtn.textContent = '🔄 실패한 ' + (job.failedPages ? job.failedPages.length : 0) + '쪽 다시 시도';
+    }
+    var quizBtn = $('#btnOcrToQuiz'); if (quizBtn) quizBtn.hidden = !(job.finished && !job.cancelled && !job.abortError);
+    var msg = $('#ocrProgMsg');
+    if (msg) {
+      var text = '', cls = '';
+      if (job.abortError) {
+        text = '❌ OCR이 중단됐어요 — ' + job.abortError;
+        if (job.lastErrorStatus === 401 || job.lastErrorStatus === 403) text += ' (설정에서 API 키·OCR 모델을 확인해 주세요. gpt-6-luna 권한이 없으면 gpt-6.2-sol로 바꿔 보세요)';
+        cls = 'error';
+      } else if (job.finished) {
+        var doc = docById(job.docId);
+        var sum = doc ? HK.summarizeOcr(doc.pages) : { remaining: 0 };
+        if (job.cancelled) { text = ''; }
+        else if (job.failed) { text = '⚠️ ' + job.done + '쪽 완료 · ' + job.failed + '쪽 실패 — ' + (job.lastError || '') + (sum.remaining ? ' · 남은 ' + sum.remaining + '쪽' : ''); cls = 'error'; }
+        else { text = '✅ ' + job.done + '쪽 OCR 완료' + (sum.remaining ? ' — 남은 ' + sum.remaining + '쪽은 나중에 이어서 OCR할 수 있어요' : ' · 모든 스캔 쪽 완료!'); cls = 'ok'; }
+      } else if (job.paused) {
+        text = job.inFlight ? ('⏸ 일시정지 — 진행 중인 ' + job.inFlight + '쪽을 마무리하고 멈춰요…') : ('⏸ 일시정지됨 — 이어하기를 누르면 남은 ' + job.pending.length + '쪽부터 계속해요');
+      } else {
+        text = job.engine === 'tesseract' ? '🧩 Tesseract.js로 결과 텍스트를 뽑는 중…' : '🔍 ' + Math.max(1, Math.min(OCR_CONCURRENCY, job.inFlight || 1)) + '쪽씩 병렬로 OCR 중…';
+      }
+      if (msg.dataset.last !== text) {
+        msg.textContent = text;
+        msg.dataset.last = text;
+        msg.hidden = !text;
+        msg.className = 'status' + (cls ? ' ' + cls : '');
+      }
+    }
+  }
+
+  function updateOcrUIForJob(job) {
+    job = job || state.ocr.job;
+    updateOcrMini();
+    updateOcrProgressPane(job);
+    if (document.body.getAttribute('data-tab') === 'docs') renderDocs();
+  }
+
+  function showOcrSetupPane() {
+    state.ocr.pane = 'setup';
+    var s = $('#ocrSetup'), p = $('#ocrProgress');
+    if (s) s.hidden = false;
+    if (p) p.hidden = true;
+  }
+  function showOcrProgressPane(job) {
+    state.ocr.pane = 'progress';
+    var s = $('#ocrSetup'), p = $('#ocrProgress');
+    if (s) s.hidden = true;
+    if (p) p.hidden = false;
+    updateOcrProgressPane(job);
+    updateOcrMini();
+  }
+
+  function currentOcrEngine() {
+    var r = document.querySelector('input[name="ocrEngine"]:checked');
+    return r ? r.value : 'vision';
+  }
+
+  function setOcrSheetTitle(doc) {
+    var info = HK.analyzeScanPages(doc.pages);
+    var sum = HK.summarizeOcr(doc.pages);
+    var t = $('#ocrSheetTitle'); if (t) t.textContent = '스캔 PDF 감지 (총 ' + doc.pageCount + '쪽)';
+    var s = $('#ocrSheetSub'); if (s) s.textContent = '글자가 없는 쪽 ' + info.lowPages.length + '쪽 · OCR 필요 ' + sum.remaining + '쪽 · 완료 ' + sum.ocrDone + '쪽';
+  }
+
+  function populateOcrSetup(doc) {
+    setOcrSheetTitle(doc);
+    var info = HK.analyzeScanPages(doc.pages);
+    var need = info.needPages.length;
+    var sum = HK.summarizeOcr(doc.pages);
+    var q = function (sel) { return $(sel); };
+    q('#ocrTotalPages').textContent = String(doc.pageCount);
+    q('#ocrNeedPages').textContent = String(need);
+    q('#ocrDonePages').textContent = String(sum.ocrDone);
+    q('#ocrRangeAllCount').textContent = String(need);
+    $$('#ocrRangeChips .chip').forEach(function (c) {
+      c.classList.toggle('active', c.getAttribute('data-range') === state.ocr.rangeMode);
+      c.disabled = need === 0;
+    });
+    q('#ocrCustomWrap').hidden = state.ocr.rangeMode !== 'custom';
+    var cinp = q('#ocrCustomRange'); if (cinp) cinp.value = state.ocr.customRange || '';
+    var hasKey = !!apiKey();
+    var engine = state.settings.ocrEngine === 'tesseract' ? 'tesseract' : 'vision';
+    if (engine === 'vision' && !hasKey) engine = 'tesseract';
+    var radio = document.querySelector('input[name="ocrEngine"][value="' + engine + '"]');
+    if (radio) radio.checked = true;
+    $$('.engine-card').forEach(function (c) { c.classList.toggle('selected', c.getAttribute('data-engine-card') === engine); });
+    var vsel = q('#ocrModelSelect'); if (vsel) vsel.value = state.settings.ocrModel || 'gpt-6-luna';
+    q('#ocrVisionOpts').hidden = engine !== 'vision';
+    q('#ocrKeyWarn').hidden = hasKey;
+    updateOcrEstimate();
+  }
+
+  function updateOcrEstimate() {
+    var doc = sheetDoc();
+    if (!doc) return;
+    var box = $('#ocrRangeError');
+    var startBtn = $('#btnOcrStart');
+    var engine = currentOcrEngine();
+    var model = ($('#ocrModelSelect') && $('#ocrModelSelect').value) || state.settings.ocrModel || 'gpt-6-luna';
+    var vopts = $('#ocrVisionOpts'); if (vopts) vopts.hidden = engine !== 'vision';
+    var sum = HK.summarizeOcr(doc.pages);
+    function showErr(t) { if (box) { box.hidden = !t; box.textContent = t || ''; } }
+    if (sum.remaining === 0) {
+      showErr('');
+      $('#ocrSelCount').textContent = '0쪽';
+      $('#ocrEstCost').textContent = '-'; 
+      $('#ocrEstTime').textContent = '-';
+      startBtn.disabled = true;
+      startBtn.textContent = '모든 쪽 OCR 완료 ✅';
+      return;
+    }
+    var sel = HK.selectOcrPages(doc.pages, { mode: state.ocr.rangeMode, custom: state.ocr.customRange });
+    if (!sel.ok) {
+      showErr(sel.error);
+      $('#ocrSelCount').textContent = '0쪽';
+      $('#ocrEstCost').textContent = '-';
+      $('#ocrEstTime').textContent = '-';
+      startBtn.disabled = true;
+      startBtn.textContent = '🚀 OCR 시작';
+      return;
+    }
+    if (!sel.pages.length) {
+      showErr(state.ocr.rangeMode === 'first30' ? '앞 30쪽은 이미 완료됐어요. 다른 범위를 골라 주세요.' : '선택한 범위에 OCR할 쪽이 없어요.');
+      $('#ocrSelCount').textContent = '0쪽';
+      $('#ocrEstCost').textContent = '-';
+      $('#ocrEstTime').textContent = '-';
+      startBtn.disabled = true;
+      startBtn.textContent = '🚀 OCR 시작';
+      return;
+    }
+    showErr('');
+    var est = HK.estimateOcrCost(sel.pages.length, engine, model);
+    $('#ocrSelCount').textContent = sel.pages.length + '쪽';
+    $('#ocrEstCost').textContent = engine === 'tesseract' ? '무료 (로컬 처리)' : (fmtUsd(est.usd) + ' (쪽당 ' + fmtUsd(est.perPageUsd) + ')');
+    $('#ocrEstTime').textContent = fmtMinutes(est.minutes);
+    var noKeyBlock = engine === 'vision' && !apiKey();
+    if (noKeyBlock) showErr('APIMaster API 키가 없어요. 설정에서 키를 넣거나 무료 Tesseract.js를 골라 주세요.');
+    if (!doc.pdfStored) showErr('PDF 원본이 저장되지 않아 OCR할 수 없어요. PDF를 다시 올려 주세요.');
+    startBtn.disabled = noKeyBlock || !doc.pdfStored;
+    startBtn.textContent = (sum.ocrDone > 0 && state.ocr.rangeMode === 'all' ? '▶ 이어서 OCR' : '🚀 OCR 시작') + ' — 선택한 ' + sel.pages.length + '쪽';
+  }
+
+  function onOcrStartClick() {
+    var doc = sheetDoc(); if (!doc) return;
+    var engine = currentOcrEngine();
+    var model = ($('#ocrModelSelect') && $('#ocrModelSelect').value) || state.settings.ocrModel || 'gpt-6-luna';
+    if (engine === 'vision' && !apiKey()) { updateOcrEstimate(); return; }
+    if (!doc.pdfStored) { toast('PDF 원본이 없어 OCR할 수 없어요. PDF를 다시 올려 주세요'); return; }
+    var sel = HK.selectOcrPages(doc.pages, { mode: state.ocr.rangeMode, custom: state.ocr.customRange });
+    if (!sel.ok || !sel.pages.length) { updateOcrEstimate(); return; }
+    var label = state.ocr.rangeMode === 'all' ? '전체' : (state.ocr.rangeMode === 'first30' ? '앞 30쪽' : state.ocr.customRange);
+    startOcrJob(doc.id, { engine: engine, model: model, pages: sel.pages, rangeLabel: label });
+  }
+
+  function openOcrSheet(docId, opts) {
+    opts = opts || {};
+    var doc = docById(docId) || curDoc();
+    if (!doc) return;
+    var job = state.ocr.job;
+    if (job && !job.finished && job.docId !== doc.id) {
+      toast('다른 자료의 OCR이 진행 중이에요 — 먼저 마무리해 주세요');
+      doc = docById(job.docId) || doc;
+    }
+    if (job && job.finished) { state.ocr.job = null; job = null; }
+    state.ocr.sheetDocId = doc.id;
+    if (!opts.keepRange) { state.ocr.rangeMode = 'all'; state.ocr.customRange = ''; }
+    var bd = $('#ocrSheetBackdrop');
+    bd.hidden = false;
+    document.body.classList.add('sheet-open');
+    if (job && job.docId === doc.id && !job.finished) {
+      showOcrProgressPane(job);
+    } else {
+      showOcrSetupPane();
+      populateOcrSetup(doc);
+    }
+  }
+
+  function closeOcrSheet() {
+    var bd = $('#ocrSheetBackdrop');
+    if (bd) bd.hidden = true;
+    document.body.classList.remove('sheet-open');
+    state.ocr.pane = null;
+  }
+
+  function bindOcrEvents() {
+    var bd = $('#ocrSheetBackdrop');
+    if (bd) bd.addEventListener('click', function (e) { if (e.target === bd) closeOcrSheet(); });
+    var bx = $('#btnOcrClose'); if (bx) bx.addEventListener('click', closeOcrSheet);
+    var chips = $('#ocrRangeChips');
+    if (chips) chips.addEventListener('click', function (e) {
+      var c = e.target.closest ? e.target.closest('.chip[data-range]') : null;
+      if (!c || c.disabled) return;
+      state.ocr.rangeMode = c.getAttribute('data-range');
+      $$('#ocrRangeChips .chip').forEach(function (x) { x.classList.toggle('active', x === c); });
+      $('#ocrCustomWrap').hidden = state.ocr.rangeMode !== 'custom';
+      if (state.ocr.rangeMode === 'custom') { var inp = $('#ocrCustomRange'); if (inp) inp.focus(); }
+      updateOcrEstimate();
+    });
+    var cinp = $('#ocrCustomRange');
+    if (cinp) cinp.addEventListener('input', function () { state.ocr.customRange = cinp.value; updateOcrEstimate(); });
+    $$('input[name="ocrEngine"]').forEach(function (r) {
+      r.addEventListener('change', function () {
+        $$('.engine-card').forEach(function (c) { c.classList.toggle('selected', c.getAttribute('data-engine-card') === r.value && r.checked); });
+        updateOcrEstimate();
+      });
+    });
+    var msel = $('#ocrModelSelect');
+    if (msel) msel.addEventListener('change', function () {
+      state.settings.ocrModel = msel.value;
+      try { localStorage.setItem(LS_SETTINGS, JSON.stringify(state.settings)); } catch (e) { /* ignore */ }
+      updateOcrEstimate();
+    });
+    var bs = $('#btnOcrStart'); if (bs) bs.addEventListener('click', onOcrStartClick);
+    var bp = $('#btnOcrPause'); if (bp) bp.addEventListener('click', toggleOcrPause);
+    var bh = $('#btnOcrHide'); if (bh) bh.addEventListener('click', closeOcrSheet);
+    var brf = $('#btnOcrRetryFailed'); if (brf) brf.addEventListener('click', retryFailedOcr);
+    var btq = $('#btnOcrToQuiz');
+    if (btq) btq.addEventListener('click', function () { closeOcrSheet(); switchTab('quiz'); });
+    var mini = $('#ocrMini'); if (mini) mini.addEventListener('click', function () { if (state.ocr.job) openOcrSheet(state.ocr.job.docId); });
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && bd && !bd.hidden) closeOcrSheet();
     });
   }
 
@@ -1748,6 +2569,7 @@
     $('#setApiKey').value = s.apiKey || '';
     $('#setModel').value = s.model || '';
     $('#setFastModel').value = s.fastModel || '';
+    var om = $('#setOcrModel'); if (om) om.value = s.ocrModel || 'gpt-6-luna';
     $('#setTtsEngine').value = s.ttsEngine || 'web';
     $('#setTtsModel').value = s.ttsModel || '';
     $('#setTtsVoice').value = s.ttsVoice || 'alloy';
@@ -1776,12 +2598,14 @@
     s.apiKey = $('#setApiKey').value.trim();
     s.model = ($('#setModel').value.trim() || 'gpt-6.2-sol');
     s.fastModel = ($('#setFastModel').value.trim() || 'gpt-6-luna');
+    var om = $('#setOcrModel'); if (om) s.ocrModel = om.value || 'gpt-6-luna';
     saveSettings();
     toast('AI 연결 설정 저장됨');
   }
 
   function savePrefs() {
     var s = state.settings;
+    var om = $('#setOcrModel'); if (om) s.ocrModel = om.value || 'gpt-6-luna';
     s.ttsEngine = $('#setTtsEngine').value;
     s.webVoice = $('#setWebVoice').value;
     s.ttsModel = ($('#setTtsModel').value.trim() || 'gpt-4o-mini-tts');
@@ -1871,7 +2695,11 @@
   function resetAll() {
     if (!confirm('모든 자료·복습 기록·설정을 지울까요? 되돌릴 수 없어요.')) return;
     if (!confirm('정말로 지울까요? 한 번 더 확인합니다.')) return;
-    Promise.all([idbClear('docs'), idbClear('review')]).then(function () {
+    cancelOcrJob();
+    terminateTessWorker();
+    state.pdfDoc = null;
+    state.ocr.job = null;
+    Promise.all([idbClear('docs'), idbClear('review'), idbClear('pdfs').catch(function () {}), idbClear('ocr').catch(function () {})]).then(function () {
       try { localStorage.removeItem(LS_SETTINGS); localStorage.removeItem(LS_LASTDOC); } catch (e) { /* ignore */ }
       state.settings = Object.assign({}, DEFAULT_SETTINGS);
       state.docs = []; state.reviews = [];
@@ -1882,7 +2710,7 @@
         return selectDoc(sample.id);
       });
     }).then(function () {
-      updateDueBadge();
+      updateDueBadge(); updateOcrMini();
       toast('초기화 완료 — 샘플 자료가 다시 들어갔어요');
     });
   }
@@ -1967,6 +2795,8 @@
     });
     var docList = $('#docList');
     if (docList) docList.addEventListener('click', function (e) {
+      var ocrBtn = e.target.closest ? e.target.closest('[data-ocr-doc]') : null;
+      if (ocrBtn) { openOcrSheet(ocrBtn.getAttribute('data-ocr-doc')); return; }
       var use = e.target.closest ? e.target.closest('[data-use-doc]') : null;
       if (use) { selectDoc(use.getAttribute('data-use-doc')); return; }
       var del = e.target.closest ? e.target.closest('[data-del-doc]') : null;
@@ -2023,6 +2853,7 @@
       if (window.__waitingSW) { window.__waitingSW.postMessage('SKIP_WAITING'); }
       else location.reload();
     });
+    bindOcrEvents();
   }
 
   /* ================================================================
@@ -2078,9 +2909,23 @@
       if (m && ['quiz', 'read', 'review', 'docs', 'settings'].indexOf(m[1]) !== -1) tab = m[1];
     } catch (e) { /* ignore */ }
 
-    Promise.all([idbAll('docs'), idbAll('review')]).then(function (res) {
+    Promise.all([idbAll('docs'), idbAll('review'), idbAll('ocr')]).then(function (res) {
       state.docs = res[0] || [];
       state.reviews = res[1] || [];
+      var ocrRecs = res[2] || [];
+      // IndexedDB OCR 캐시를 문서 페이지에 복구(영구 캐시 · 이어하기)
+      if (ocrRecs.length && state.docs.length) {
+        var byDoc = {};
+        ocrRecs.forEach(function (r) { if (r && r.docId) (byDoc[r.docId] = byDoc[r.docId] || []).push(r); });
+        state.docs.forEach(function (d) {
+          var recs = byDoc[d.id];
+          if (!recs || !recs.length || !Array.isArray(d.pages)) return;
+          var before = JSON.stringify(d.pages.map(function (p) { return [p.text, !!p.ocr]; }));
+          d.pages = HK.mergeOcrCache(d.pages, recs);
+          var after = JSON.stringify(d.pages.map(function (p) { return [p.text, !!p.ocr]; }));
+          if (before !== after) idbPut('docs', d).catch(function () {});
+        });
+      }
       if (!state.docs.length) {
         var sample = HK.makeSampleDoc();
         return idbPut('docs', sample).then(function () {
@@ -2122,6 +2967,13 @@
     applySelfRating: applySelfRating,
     startReviewItem: startReviewItem,
     handlePdfUpload: handlePdfUpload,
+    openOcrSheet: openOcrSheet,
+    closeOcrSheet: closeOcrSheet,
+    startOcrJob: startOcrJob,
+    toggleOcrPause: toggleOcrPause,
+    retryFailedOcr: retryFailedOcr,
+    renderPageCanvas: renderPageCanvas,
+    idbAll: idbAll,
     createSampleFromPages: function (pages, outline) {
       var chs = HK.detectChapters(pages, outline || null);
       chs.forEach(function (c) { c.id = uid('ch'); });
