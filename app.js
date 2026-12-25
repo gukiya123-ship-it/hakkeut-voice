@@ -86,8 +86,23 @@
     var diff = ts - now;
     if (diff <= 0) return '지금 복습';
     var day = 24 * 60 * 60 * 1000;
-    if (diff < day) return Math.max(1, Math.round(diff / 60000)) + '분 뒤';
+    if (diff < 60 * 60 * 1000) return Math.max(1, Math.round(diff / 60000)) + '분 뒤';
+    if (diff < day) return Math.round(diff / 3600000) + '시간 뒤';
     return Math.round(diff / day) + '일 뒤';
+  }
+  function dueText(item) {
+    if (!item) return '10분 뒤';
+    if (item.intervalDays > 0) {
+      var d = new Date(item.due);
+      return item.intervalDays + '일 뒤 (' + (d.getMonth() + 1) + '/' + d.getDate() + ')';
+    }
+    return '10분 뒤';
+  }
+  function overdueText(due, now) {
+    var diff = now - due;
+    if (diff < 60 * 60 * 1000) return '지금 복습';
+    if (diff < 24 * 60 * 60 * 1000) return Math.floor(diff / 3600000) + '시간 지남';
+    return Math.floor(diff / (24 * 60 * 60 * 1000)) + '일 지남';
   }
   function todayStr() {
     var d = new Date();
@@ -864,6 +879,7 @@
       $$('.self-rating .chip', $('#feedbackCard')).forEach(function (b) {
         b.classList.toggle('active', b.getAttribute('data-rate') === rating);
       });
+      var ft = $('#fbDueText'); if (ft) ft.textContent = '다음 복습 ' + dueText(item);
       toast('다음 복습: ' + (rating === 'again' ? '10분 뒤' : sched.intervalDays + '일 뒤'));
     });
   }
@@ -880,7 +896,7 @@
     html += '<div class="score-head">' +
       '<div class="score-ring ' + cls + '" style="--p:' + g.score + '"><span>' + g.score + '</span></div>' +
       '<div><div class="verdict ' + cls + '">' + (verdictText === '맞음' ? '✅ 맞음' : verdictText === '부분맞음' ? '🟡 부분맞음' : '🔴 다시') + '</div>' +
-      '<div class="muted small">' + (item && item.intervalDays ? '다음 복습 ' + fmtDue(item.due) + ' (간격 ' + item.intervalDays + '일)' : '10분 뒤 다시') + '</div></div></div>';
+      '<div class="muted small" id="fbDueText">다음 복습 ' + esc(dueText(item)) + '</div></div></div>';
 
     html += '<div class="fb-section"><h3>✅ 잘 맞춘 키워드</h3><div class="kw-list">';
     if (g.hit_keywords.length) g.hit_keywords.forEach(function (k) { html += '<span class="kw hit">' + esc(k) + '</span>'; });
@@ -1653,7 +1669,7 @@
         list.innerHTML = due.map(function (r) {
           var doc = docById(r.docId);
           var cls = gradeClass(r.lastScore || 0);
-          var late = r.due < now ? ' · ' + fmtDue(r.due) : '';
+          var late = r.due < now ? ' · ' + overdueText(r.due, now) : '';
           return '<button type="button" class="due-item" data-due-id="' + esc(r.id) + '">' +
             '<span class="due-q">' + esc(r.question.length > 76 ? r.question.slice(0, 75) + '…' : r.question) +
             '<span class="due-meta">' + esc((doc ? doc.name + ' · ' : '') + (r.chapterTitle || '')) + ' · ' + (r.type === 'ox' ? 'O/X' : '서술') + late + '</span></span>' +
