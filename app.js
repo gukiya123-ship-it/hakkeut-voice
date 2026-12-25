@@ -2021,8 +2021,10 @@
   function registerSW() {
     if (!('serviceWorker' in navigator)) return;
     var refreshing = false;
+    var hadController = !!navigator.serviceWorker.controller;
     navigator.serviceWorker.addEventListener('controllerchange', function () {
-      if (refreshing) return;
+      // 첫 설치(clients.claim) 때는 새로고침하지 않고, 기존 워커가 새 버전으로 교체될 때만 새로고침
+      if (!hadController || refreshing) return;
       refreshing = true;
       location.reload();
     });
